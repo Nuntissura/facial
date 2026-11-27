@@ -294,6 +294,90 @@ pub fn run(config: AppConfig, out_dir: Option<PathBuf>, tabs: &[Tab]) -> Result<
         ));
     }
 
+    // WP-089: the Manual topic on unnamed face groups, at each of its main
+    // headings. Each heading must be on screen and unclipped, and so must the
+    // first line under it, which proves the page scrolled to it.
+    if tabs.contains(&Tab::Manual) {
+        for (base, heading, first_line) in [
+            (
+                "manual_match_groups",
+                "Match unnamed face groups",
+                "Match groups the faces of one unknown person",
+            ),
+            (
+                "manual_match_groups_limits",
+                "What it does not do",
+                "It never names anyone by itself.",
+            ),
+            (
+                "manual_match_groups_people",
+                "Microsteps for people",
+                "Each step is one action and what you should see after it.",
+            ),
+            (
+                "manual_match_groups_models",
+                "Microsteps for models (LLM agents)",
+                "Use only the commands below.",
+            ),
+        ] {
+            app.set_active_tab(Tab::Manual);
+            app.debug_manual_show_heading(Some(heading));
+            // egui animates a scroll to a heading over up to 0.3 s, and the
+            // inspector advances time by 1/60 s per frame: 40 frames let it
+            // arrive.
+            let mut shapes = Vec::new();
+            for _ in 0..40 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                shapes = ctx.run(input, |ctx| app.render_ui(ctx)).shapes;
+            }
+            app.debug_manual_show_heading(None);
+            let mut rects = Vec::new();
+            let mut texts = Vec::new();
+            let mut svg_body = String::new();
+            for (index, clipped) in shapes.iter().enumerate() {
+                emit_shape_clipped(
+                    &clipped.shape,
+                    clipped.clip_rect,
+                    index,
+                    &mut svg_body,
+                    &mut rects,
+                    &mut texts,
+                );
+            }
+            // The artifacts are written first, so a failed check leaves the
+            // picture that shows why.
+            let svg = wrap_svg(&svg_body, SCREEN_W, SCREEN_H);
+            write_visual_artifacts(&root, base, &svg)?;
+            std::fs::write(
+                root.join(format!("{base}.layout.json")),
+                serde_json::to_string_pretty(&build_layout_json(Tab::Manual, &rects, &texts))
+                    .unwrap_or_default(),
+            )
+            .map_err(|e| format!("write {base}.layout.json: {e}"))?;
+            for required in [heading, first_line] {
+                let shown = texts.iter().any(|text| {
+                    text.rows
+                        .iter()
+                        .any(|row| row.text.contains(required) && !row.clipped)
+                });
+                if !shown {
+                    return Err(format!(
+                        "{base}: Manual text is missing, clipped or off-screen: {required}"
+                    ));
+                }
+            }
+            index_rows.push((
+                base.to_string(),
+                format!("Manual: {heading}"),
+                rects.len(),
+                texts.len(),
+            ));
+        }
+    }
+
     if tabs.contains(&Tab::Timeline) {
         for (base, preset, title, required) in [
             (

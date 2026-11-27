@@ -727,6 +727,7 @@ match:
     worker_status_path: match_intent_open_groups_receipt_result.grouping.worker_and_result.worker_with_active_and_last_failure_code
     dry_run_in_gui: holds_no_match_busy_state_one_at_a_time_stopped_by_pause_all_workspace_switch_and_shutdown
     group_route_fields: unused_fields_are_rejected_open_ungrouped_takes_id_as_continuation_and_no_offset
+    manual_evidence: {tool: facial-cli_ui-inspect_--tab_manual, captures: [manual_match_groups, manual_match_groups_limits, manual_match_groups_people, manual_match_groups_models], gate: heading_and_first_line_on_screen_and_unclipped}
     frame_evidence: {tool: facial-cli_ui-inspect_--tab_match, presets: [match_groups_large, match_group_large], output: <preset>.frames.json, gate: p95_at_most_16700_us_and_match_work_counters_unchanged, kind: inspector_component_not_the_packaged_reference_display_protocol}
     test_surfaces: {store: product/src/match_store/grouping/tests.rs, service_worker: product/src/service_match_groups.rs, view_state: product/src/ui_match_groups.rs, intents_and_maintenance: product/src/api.rs, cli: product/src/lib.rs, face_crops: product/src/media_thumbs.rs, focused_filter: wp089_}
     index_probe_states: [not_run, passed, index_omission_suspected, insufficient_sample, index_plan_unverified, probe_unavailable]

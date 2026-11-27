@@ -15592,7 +15592,12 @@ mod tests {
         let current = store.control_job(&revision_fence.job_id, "resume").unwrap();
         assert_eq!(current.lifecycle().unwrap(), JobLifecycle::Running);
         assert_eq!(store.desired_mode().unwrap(), DesiredMode::OperatorPaused);
-        assert_eq!(store.holds().unwrap(), vec!["power_saver"]);
+        // Since the operator pause is fenced before dispatch it is also
+        // listed as a hold; recovery removed only the quarantine.
+        assert_eq!(
+            store.holds().unwrap(),
+            vec!["operator_paused", "power_saver"]
+        );
         assert!(!store.can_attempt_automatic(JobLifecycle::Running).unwrap());
         close(&root, store);
     }

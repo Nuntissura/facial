@@ -269,6 +269,154 @@ mod tests {
         surreal_store::wait_until_closed(&MediaDb::db_path(&root)).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    /// A closed track of `count` observations whose stored faces are listed
+    /// in time order. Returns the track id and the face ids in that order.
+    fn closed_track(store: &MatchStore, count: usize) -> (String, Vec<String>) {
+        let fingerprint = "c".repeat(64);
+        let mut tracker =
+            VideoTracker::new(fingerprint.clone(), 0, VideoPolicy::default()).unwrap();
+        let mut observations = Vec::new();
+        for step in 0..count as i64 {
+            observations.extend(
+                tracker
+                    .ingest(VideoFrame {
+                        stream_index: 0,
+                        playback_origin: VideoTime::default(),
+                        time: VideoTime {
+                            pts: step * 500,
+                            numerator: 1,
+                            denominator: 1000,
+                        },
+                        frame_sha256: format!("{:064x}", step + 101),
+                        scene_score: 0.0,
+                        detections: vec![VideoDetection {
+                            source_index: 0,
+                            bounds: [0.1, 0.1, 0.3, 0.3],
+                            quality: 0.9,
+                            pose_bucket: "frontal".into(),
+                            detector_generation: "fixture-detector".into(),
+                        }],
+                    })
+                    .unwrap()
+                    .observations,
+            );
+        }
+        let track_id = observations[0].track_id.clone();
+        let mut rows = Vec::new();
+        let mut face_ids = Vec::new();
+        for (index, observation) in observations.iter().enumerate() {
+            let face_id = format!("video-face-{}", observation.observation_id);
+            let face = FaceObservation {
+                face_id: face_id.clone(),
+                media_key: "clips/order.mp4".into(),
+                media_fingerprint: fingerprint.clone(),
+                source_index: index as u32,
+                source_width: None,
+                source_height: None,
+                exif_orientation: None,
+                bounds_normalized: observation.detection.bounds.to_vec(),
+                landmarks_normalized: Vec::new(),
+                alignment_valid: false,
+                quality: 0.9,
+                pose_bucket: "frontal".into(),
+                operator_owned: false,
+                schema_generation: MATCH_SCHEMA_GENERATION.into(),
+                face_revision: 1,
+                created_at: now(),
+                updated_at: now(),
+            };
+            let row = StoredVideoObservation {
+                observation_id: observation.observation_id.clone(),
+                face_id: face_id.clone(),
+                track_id: track_id.clone(),
+                media_key: face.media_key.clone(),
+                media_fingerprint: fingerprint.clone(),
+                revision: 1,
+                closed: index + 1 == count,
+                exemplar: index == 0,
+                payload: serde_json::to_string(observation).unwrap(),
+            };
+            rows.push((
+                FACE_TABLE.to_string(),
+                face_id.clone(),
+                serde_json::to_value(face).unwrap(),
+            ));
+            rows.push((
+                VIDEO_OBSERVATION_TABLE.to_string(),
+                row.observation_id.clone(),
+                serde_json::to_value(row).unwrap(),
+            ));
+            face_ids.push(face_id);
+        }
+        let _guard = store.mutation_write_guard("video order fixture").unwrap();
+        store.commit_owned_unlocked(&rows, &[]).unwrap();
+        (track_id, face_ids)
+    }
+
+    #[test]
+    fn wp086_track_corrections_accept_a_track_whose_faces_are_not_in_face_id_order() {
+        let root = std::env::temp_dir().join(format!(
+            "facial-wp086-track-order-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = MatchStore::open(&root).unwrap();
+        let first = store.create_person("First Person", Vec::new()).unwrap();
+        let second = store.create_person("Second Person", Vec::new()).unwrap();
+        let (track_id, face_ids) = closed_track(&store, 6);
+        // The fixture is deterministic: its faces in time order are not in
+        // FaceId order, which is the case the planner used to refuse.
+        let mut sorted = face_ids.clone();
+        sorted.sort();
+        assert_ne!(face_ids, sorted);
+        assert_eq!(
+            store.video_track_snapshot(&track_id).unwrap().face_ids,
+            face_ids
+        );
+
+        let correct = |action, person: Option<&str>| {
+            let preview = store
+                .preview_video_track_correction(&track_id, action, person)
+                .unwrap();
+            store.apply_video_track_correction(&preview).unwrap()
+        };
+        let person_of = |face_id: &String| {
+            store
+                .get_one::<Assignment>(ASSIGNMENT_TABLE, face_id)
+                .unwrap()
+                .map(|assignment| assignment.person_id)
+        };
+        correct(TrackCorrectionAction::Assign, Some(&first.person_id));
+        // Reassign: every face of the track moves to the second Person.
+        correct(TrackCorrectionAction::Reassign, Some(&second.person_id));
+        assert!(face_ids
+            .iter()
+            .all(|face_id| person_of(face_id).as_deref() == Some(second.person_id.as_str())));
+        // Remove, Ignore and Not a person act on the whole track too, and
+        // each is undone exactly.
+        let removed = correct(TrackCorrectionAction::Remove, Some(&second.person_id));
+        assert!(face_ids.iter().all(|face_id| person_of(face_id).is_none()));
+        let ignored = correct(TrackCorrectionAction::Ignore, None);
+        assert!(face_ids.iter().all(|face_id| store
+            .get_one::<Value>(FACE_DISPOSITION_TABLE, face_id)
+            .unwrap()
+            .is_some()));
+        store.undo_correction(&ignored.operation_id).unwrap();
+        let not_a_person = correct(TrackCorrectionAction::NotAPerson, None);
+        store.undo_correction(&not_a_person.operation_id).unwrap();
+        assert!(face_ids.iter().all(|face_id| store
+            .get_one::<Value>(FACE_DISPOSITION_TABLE, face_id)
+            .unwrap()
+            .is_none()));
+        store.undo_correction(&removed.operation_id).unwrap();
+        assert!(face_ids
+            .iter()
+            .all(|face_id| person_of(face_id).as_deref() == Some(second.person_id.as_str())));
+        drop(store);
+        surreal_store::wait_until_closed(&MediaDb::db_path(&root)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
 impl MatchStore {
     pub fn preview_video_track_correction(
@@ -394,12 +542,22 @@ impl MatchStore {
                 }
                 None
             };
+            // The batch planner takes faces in FaceId order; a track lists
+            // them in time order. Each fence travels with its face.
+            let mut ordered = track
+                .face_ids
+                .iter()
+                .cloned()
+                .zip(fences.iter().cloned())
+                .collect::<Vec<_>>();
+            ordered.sort_by(|left, right| left.0.cmp(&right.0));
+            let (batch_faces, batch_fences): (Vec<_>, Vec<_>) = ordered.into_iter().unzip();
             let plan = self.plan_batch_correction_unlocked(
                 action,
                 source,
                 target,
-                track.face_ids.clone(),
-                fences.clone(),
+                batch_faces,
+                batch_fences,
                 operation_id.clone(),
                 planned_at.clone(),
             )?;

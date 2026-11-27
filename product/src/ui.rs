@@ -1609,6 +1609,9 @@ pub struct FacialApp {
     show_manual: bool,
     font_size_pt: f32,
     manual_scroll_target: Option<usize>,
+    /// Inspector only (WP-089): keep the Manual scrolled to the `##` or `###`
+    /// heading with exactly this text.
+    debug_manual_heading: Option<String>,
     // Options sub-tab: false = Preferences, true = Advanced / Debug (WP-026).
     options_advanced: bool,
     // Manual TOC: index of the section last jumped to (highlighted in the sidebar). (WP-026)
@@ -2791,6 +2794,7 @@ impl FacialApp {
             show_manual,
             font_size_pt: config_font_size,
             manual_scroll_target: None,
+            debug_manual_heading: None,
             options_advanced: false,
             manual_current_section: 0,
             compare_clipboard: Vec::new(),
@@ -27337,18 +27341,21 @@ impl FacialApp {
                         .size((body_size * 1.18).round())
                         .color(theme::ink()),
                 ));
-                if target == Some(h) {
+                if target == Some(h) || self.debug_manual_heading.as_deref() == Some(rest) {
                     resp.scroll_to_me(Some(egui::Align::TOP));
                 }
                 theme::hairline(ui);
                 h += 1;
             } else if let Some(rest) = line.strip_prefix("### ") {
                 flush(ui, &mut para, &mut para_has);
-                ui.add(egui::Label::new(
+                let resp = ui.add(egui::Label::new(
                     egui::RichText::new(rest)
                         .family(FontFamily::Name(theme::HEADING_FAMILY.into()))
                         .color(theme::ink()),
                 ));
+                if self.debug_manual_heading.as_deref() == Some(rest) {
+                    resp.scroll_to_me(Some(egui::Align::TOP));
+                }
             } else {
                 if para_has {
                     para.append(
@@ -30490,7 +30497,11 @@ mod tests {
         let lease = store.governor().try_acquire(crate::match_store::ResourceRequest {
             cpu_inference: 1, ..Default::default()
         }).unwrap();
-        let current_command = wp087_rendered_intent_command("diagnostics");
+        let mut current_command = wp087_rendered_intent_command("diagnostics");
+        // `diagnostics` does not page; the validator refuses an offset on it.
+        if let CommandKind::MatchIntent { offset, .. } = &mut current_command.command {
+            *offset = None;
+        }
         assert_eq!(api::dispatch_ui_intent(&app.api_paths, &current_command).status,
             api::ActionStatus::Accepted);
         assert!(app.poll_and_apply_model_intent(&ctx));
@@ -35632,6 +35643,11 @@ impl FacialApp {
     /// Headless-inspector hook for non-pointer navigation boundary checks.
     pub fn debug_set_active_tab(&mut self, tab: Tab) {
         self.active_tab = tab;
+    }
+
+    /// Inspector only: keep the Manual scrolled to one heading, or not.
+    pub(crate) fn debug_manual_show_heading(&mut self, heading: Option<&str>) {
+        self.debug_manual_heading = heading.map(str::to_string);
     }
 
     /// Record where the native video child should sit this frame (WP-065).
