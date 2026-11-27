@@ -1606,6 +1606,10 @@ supersedes the corresponding statement in the WP-050..WP-063 sections.
   **Same** confirmation; they are neither confirmed identity evidence nor trusted exemplars.
   Filename, folder, caption, clothing, time, location, album, and co-occurrence cannot
   establish identity in the core image workflow.
+- Operator-confirmed faces may order the Person naming list for an unnamed face group
+  (17.10, WP-089). That ordering is display order only: it is never recognition evidence,
+  a trusted exemplar, an assignment input, a suggestion, or a preselected choice, and
+  strict recognition never reads it.
 - Exact/perceptual duplicate families contribute at most one unit of clustering
   density while every physical asset remains visible in galleries.
 - The frozen multi-label hard-slice registry uses stable IDs and predeclared ground-truth
@@ -2079,3 +2083,226 @@ supersedes the corresponding statement in the WP-050..WP-063 sections.
 - Focused and full Rust tests, governance parsing, Manual fresh-context operation,
   canonical executable checks, packaged probes, and independent high-risk adversarial
   review must pass before packet/taskboard/spec/topology completion claims synchronize.
+
+### 17.10 Unnamed face groups and group naming (WP-089)
+
+- Match groups the faces of one unknown person without operator action and shows each
+  group as face crops in **Match -> Unidentified**, where the operator names a whole group
+  once. Operator decisions D-089-1 through D-089-8 in
+  `governance/workpackets/wp-089-match-unnamed-face-groups-v1.yaml` are the authority for
+  the default preset, sequencing, the Strict default, the likely-Person hint, the
+  strength of a group name, what grouping may read and remove, naming a video face with
+  its whole track, and applying one confirmation in size-bounded steps.
+- An unnamed group is a machine cluster: regenerable, never identity truth, never read by
+  strict recognition, never a trusted reference, and never exported in an identity bundle.
+  Grouping writes no assignment, constraint, Look, trusted member, or Person row; it reads
+  them only to tell whether a face is free to be grouped and to order the likely-Person
+  hint (D-089-6).
+  Strict automatic recognition, its WP-082 calibration gate, and trusted-reference
+  enrollment are unchanged.
+- Grouping policy is the versioned record `unnamed-grouping-policy-v1`, bound to the model
+  generation and stored on every group row. The operator chooses a named preset and never
+  sees raw numbers: **Strict** (default, link similarity 0.60) or **Balanced** (0.50). Both
+  use minimum quality 0.70, three independent density families, a 112-source-pixel minimum
+  face-box shorter side, 64 neighbours per seed, 16 exemplars per group, and at most three
+  retries per deferred face. These values are provisional until the read-only calibration
+  dry run on the operator library fixes them; no error rate is claimed from them. The
+  explicit unnamed cluster review of 17.8 keeps explicitly selected faces and
+  caller-supplied thresholds. The preset lives in regenerable grouping state, so
+  `rebuild_match_analysis` and `clear_all_match_data` return it to Strict.
+- A face is eligible only when it passes the existing unnamed-review eligibility (current
+  model generation, active embedding, valid alignment, quality floor, no assignment, no
+  Person cannot-link, no trusted membership, no disposition, current source) and the
+  face-size floor. A face with unknown source dimensions is not eligible. A face of a video
+  track that is still being followed is not eligible either, because the time range of its
+  track is not final; it is not recorded as deferred, so every pass looks at it again and
+  waiting uses up none of its retries.
+- Faces are processed in ascending FaceId order from a durable cursor; a scan page never
+  splits the model-generation rows of one face. For each seed, Match fetches neighbours
+  through the vector index with an unfiltered nearest-neighbour query (model generation and
+  active state are checked afterwards on the returned rows) and keeps those whose exact
+  cosine is at or above the link similarity. Every kept row is checked for eligibility, and
+  the nearest 64 eligible ones are the seed's neighbours, so named, ignored, or low-quality
+  faces near a seed never hide the faces and groups behind them. A video track that cannot
+  be read makes its face ineligible and is not read again for the same seed. A
+  byte-identical copy reaches the group of
+  its counterpart through content identity, not through the index. The seed joins an
+  existing group only when it matches every exemplar of exactly one group, that group's
+  exemplars span at least the minimum number of independent families, and it conflicts
+  with no member's image. When it matches more than one such group it joins none and those
+  groups are recorded as similar. Otherwise the conservative unnamed kernel runs over the
+  seed and its ungrouped eligible neighbours; the resulting cluster that contains the seed
+  becomes a new group when it meets the family floor. A seed that joins nothing, an
+  ambiguous seed, and a seed that is not eligible are tried again by later passes, at most
+  three times; a seed below the size or quality floor only after it is analysed again.
+  Known limits: only the eight best-matching candidate groups of a seed are compared, and
+  a group that already holds more than 256 faces from one media file takes no further face
+  from that file.
+- Two faces conflict when they come from the same still-image content and are different
+  detected faces, or from two tracks of the same video stream whose time ranges overlap.
+  Conflicting faces never share a group. Byte-identical copies of one image and exemplars
+  of one video track are the same density family and count once.
+- A group id is a hash of the policy version, model generation, and founding FaceId. An
+  incremental pass never moves a member between groups and never renumbers a group. It
+  removes a member only when the face stops being eligible (named, ignored, marked not a
+  face, re-analysed, or deleted) or when its group has fallen below the density floor, for
+  example after most of it was named: such a group takes no new face and is dissolved by
+  the next pass, and its faces are evaluated again like any ungrouped face. When exemplars
+  leave a group and the remaining ones span fewer families than the floor, other members of
+  further families take their place, chosen from a bounded sample by strongest agreement;
+  a group that still has too few exemplar families is dissolved the same way. Groups are
+  never merged automatically. A full regroup is an explicit confirmed maintenance action.
+  It writes one state row; the next pass then removes every group row in bounded pages and
+  regroups, and reproduces identical group ids and membership on an unchanged store. Until
+  that pass has run, the old groups stay visible.
+- Storage is schema version 23, all regenerable: `match_machine_cluster`,
+  `match_machine_cluster_member`, `match_machine_cluster_link`, `match_grouping_deferred`,
+  and one `match_grouping_state` row. A new store is created at schema 22 and then takes
+  the same 22-to-23 step as an upgraded store, in its own transaction, so creating the
+  grouping tables does not lengthen the first schema transaction. `rebuild_match_analysis` and `clear_all_match_data`
+  remove these rows and the cached face crops, and their receipts state whether every crop
+  was removed; rebuild preserves all operator-owned truth. When a face leaves a group
+  through a correction, its member row and the group's recomputed counts and exemplars are
+  written in the correction's own transaction. That recount reads only rows of the leaving
+  faces and the members that share their file content, never a whole group. The state row
+  keeps the row counts of the four group tables; every writer changes them in the
+  transaction that changes the rows, so status, the group list, and a regroup never count
+  a table. A deferral record of a face that is eligible but ungrouped carries the face's
+  media key under its own index, which is all the ungrouped-media page reads.
+- Grouping is a dedicated resumable background job, not a per-asset index stage. A pass is
+  queued when an index worker stops for a job that analysed at least one asset (completed,
+  partial, failed, cancelled, or paused), when a job that analysed at least one asset is
+  cancelled while no worker runs for it, after a correction that frees faces, after a
+  correction that takes a face out of its group without giving it a Person or a
+  disposition, such as a video track split (queued in that correction's own transaction),
+  after an identity import, an import rollback, or a recovery-bundle restore, after a
+  confirmed regroup, and when **Match -> Unidentified** is opened on a store that holds
+  analysed faces but no grouping state or has a pass pending. Store initialization, Media
+  browsing, and read-only commands never start it. A pass that an earlier session left
+  pending is continued only by something this session is allowed to start grouping with:
+  one of these triggers, opening **Match -> Unidentified**, Resume all, or a per-job
+  resume. A hold that ends, for example after a video played in Media, continues a pending
+  pass only once one of those has happened in the session. A pass runs the phases `reset`
+  (after a change of model generation or policy and after a regroup: old rows are removed
+  in bounded pages),
+  `prune`, `probe`, and `seed`. One safe unit is one seed, one bounded page of a phase, or
+  one bounded read of further video tracks for a seed, and ends or checkpoints within
+  2,000 ms. It runs as Background work under the Match governor, obeys operator pause and
+  every transient hold with no new unit admitted later than 250 ms after either, resumes
+  from its durable cursor after restart, and returns every lease on success, failure,
+  timeout, cancellation, and shutdown. A unit that never received the database lane
+  because foreground work held it is repeated and raises no hold; only an unknown commit
+  outcome or a lost database owner raises the recovery hold. A seed whose unit fails or
+  overruns three times is recorded as failed so it cannot stall the pass.
+- Index trust: each pass checks a bounded deterministic sample with an exact scan. A
+  qualifying neighbour that the index query omitted sets `index_omission_suspected` in
+  status; `passed` is reported only when at least one qualifying pair was checked, and
+  `insufficient_sample` otherwise. Match never rebuilds the vector index on its own;
+  precision never depends on index completeness because every join is decided by exact
+  cosine.
+- Naming uses one closed batch correction, `assign_person` (operation kind
+  `batch_assign_person`): selected unassigned faces become `operator_confirmed` assignments
+  of one Person in **Unsorted** with provenance `operator_group_assignment_v1`. It uses the
+  existing preview with exact Person/face/media counts, exact fences, the 4,096-row limit,
+  and durable undo. One persisted operation is also bounded in serialized size, which a
+  few dozen assignments reach, so one naming is applied as successive steps that each fit
+  one operation; every step is an ordinary exact preview and apply. One operator
+  confirmation covers exactly the faces that were previewed, at most 1,024: a face that
+  joins the group afterwards is never included, and a previewed face is still named when
+  grouping has meanwhile released it, as long as it has no Person. The preview states the
+  exact face and media counts of the confirmation and the exact delta of its first step.
+  The view undoes all steps of the last naming, ignore, or not-a-face action of the
+  session together, newest first, and says which action that is; each step stays durably
+  undoable on its own. A step that the busy correction pipeline turns away was not applied
+  and is offered again, a bounded number of times; a step that is lost on the way, or
+  fails, ends the run with what was applied left applied and undoable. A step whose commit
+  outcome the database did not report is kept for Undo. An undo step the store refuses is
+  dropped from the view's list, so it cannot block the steps before it, and stays in
+  Match's operation history. Clear all, an identity import or rollback, and a restore
+  empty the view's list. The durable assignment row carries the
+  provenance only: group ids and the grouping policy are regenerable and are not written
+  into operator truth. It never authorizes a trusted reference, and no group action
+  deletes media. Deselected faces keep their analysis and stay in the remaining group or
+  ungrouped. A video face stands for its whole track (D-089-7, option A): naming takes
+  every stored face of a closed track that has no Person yet, also the ones the group does
+  not list, and the preview counts them. A track keeps one stored face per 500 ms, up to
+  600, and one operation holds a few dozen assignments, so one confirmed naming applies a
+  track over as many steps as it needs. The faces of a track that the group lists are
+  applied after its other faces, so a naming that ends inside a track leaves the track
+  listed in its group; the next preview takes exactly the faces of it that are left, and
+  the view says how many tracks a run left named in part. A track is partly named only
+  while a naming is in progress or after one that was stopped or failed. A track that is
+  longer than one confirmation covers is taken as far as the confirmation goes, and the
+  preview says so. The store accepts a name for part of a closed track, and refuses one
+  that would put a second Person on a track: every face of the track that already has a
+  Person must have the Person being assigned. A track is left out whole while it is still
+  being tracked, when one of its faces has another Person or a disposition, when one of
+  its faces belongs to another group, when the operator excluded one of its faces from
+  the chosen Person, and when the operator left one of its listed faces out. A single
+  face the operator excluded from the chosen Person is skipped and reported, not an
+  error. The video track corrections of 17.8 need a track that is assigned as a whole or
+  not at all, so a track that is named in part is finished or undone first. Ignore and
+  Not a face act on the listed faces only. Undoing a naming returns its faces to the
+  unassigned
+  pool; the next pass groups them again, which need not reproduce the group as it was.
+- Likely-Person hint: when the naming control of a group is open, at most five People are
+  listed first, ranked by the best exact cosine between the group's exemplars and
+  `operator_confirmed` faces of the same model generation at or above the active link
+  similarity. Only People the autocomplete filter admits for the typed text are listed,
+  under the same catalog-revision fence. Nothing is preselected, no score is shown, nothing
+  is written, and without a qualifying face the existing order is used.
+- **Match -> Unidentified** shows unnamed groups largest first and ungrouped media, both in
+  bounded pages that reach the last row; the group list reads itself again while a pass is
+  pending. Ungrouped media are media with at least one face that a pass looked at and left
+  in no group because it is too sparse or ambiguous; faces that are named, ignored, not
+  eligible, or below the size or quality floor are not listed, and neither is a stored
+  video observation that is not an exemplar. Its pages follow each other by continuation,
+  in media-key order. A page request of an older view, including the list's own timer read,
+  is dropped when the operator pages on. A group that cannot be read stays open with the
+  faces left out and the chosen Person, and offers Retry; only a group that no longer
+  exists returns to the list. A preview of a group whose face count changed since it was
+  shown is not offered for confirmation: the group is shown again first. Face-crop work is
+  cancelled when the view is left. Group detail shows face crops weakest match first, all
+  selected by default,
+  with name-as-new-Person, assign-to-existing-Person, Ignore faces, Not a face,
+  open-in-Viewer, and a similar-groups list. Open-in-Viewer is an explicit action on one
+  face: its folder opens in a Media tab with that file selected and shown by the Viewer,
+  and a file Media cannot show is reported. Opening a similar group keeps the chosen
+  Person; nothing else chosen or typed carries from one group to another. Face crops are
+  cut off the render thread through the shared thumbnail engine and cached as regenerable
+  files: a still face from its stored source rectangle, oriented afterwards, and a video
+  face from the exact decoded frame its observation names (presentation timestamp, time
+  base, and stream) within a bounded decode. A frame that can no longer be decoded exactly
+  shows a placeholder, never other pixels. Group views perform no database, filesystem,
+  decode, model, or worker-start work on the paint path. Ordinary Media browsing shows no
+  group presentation and starts no grouping work, and ordinary `ui_snapshot` refuses a
+  frame that shows face crops.
+- Model routes: `match_intent` actions `open_groups` and `open_group` with bounded
+  offsets (an offset past the end shows the last page), `open_ungrouped`, which takes the
+  `next_after` of the page before as `id` and no offset, and `group_request`, which returns
+  the complete preview-only batch payload for the next step of one group, sized to fit one
+  persisted operation, reading on past members it has to skip. These four routes reject
+  every field they do not use. The
+  existing `open_media_faces` is the model equivalent of open-in-Viewer;
+  `match_batch_correction_preflight` and `match_correction` accept `assign_person`;
+  `match_maintenance` accepts the confirmed `regroup_unnamed`;
+  `match_status.grouping` reports counts, phase, scan progress, policy version, preset,
+  whether a recognition model is active, and the omission probe result without names,
+  media keys, crops, vectors, or similarity values. A running GUI owns the store, so
+  `match_status` cannot open it then; the terminal receipt of `open_groups` carries the
+  same block as `result.grouping`, and there also `worker`: whether the grouping worker
+  runs and the closed failure code of its last stop when that was an error. A requested
+  pass that cannot run is shown as waiting for an active recognition model, for resume, or
+  for a hold, never as running, and no worker is started for it. A worker that stopped
+  after repeated errors is shown as stopped, with that code. The receipt of
+  `regroup_unnamed` states the row counts that the next pass will remove.
+  `facial-cli match_grouping_dry_run` is the read-only calibration route when no GUI owns
+  the store, and the `match_maintenance` action `grouping_dry_run` is the same report
+  through a running GUI: it groups the indexed library in memory at several link
+  similarities and reports, per link similarity, counts and the lowest similarity found
+  inside any group, with no name, media key, FaceId, or vector. It reads in bounded
+  background database units, writes nothing, and starts no grouping. Through a running GUI
+  it does not hold the Match busy state, so naming and corrections stay available while it
+  runs, and one runs at a time. It ends with `grouping_dry_run_stopped` on Pause all, on a
+  workspace switch, and on shutdown; started while Match is already paused, it runs to its
+  end.

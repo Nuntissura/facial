@@ -2,7 +2,7 @@ taskboard_id: TB-FACIAL-WORKBENCH-001
 project: facial-workbench
 status: active
 created_at: 2026-06-08
-updated_at: 2026-10-08
+updated_at: 2026-11-26
 items:
   - id: WP-001
     title: Repo split, topology, and taskboard foundation
@@ -1182,6 +1182,26 @@ items:
       - packaging callers, executable lookup, configuration, and governance enforcement
 
     outcome: "Cargo containment guard, package integration, bounded compiled fixture, independent review, and exact legacy/final cleanup passed; Match status unchanged."
+
+  - id: WP-089
+    title: Match unnamed face groups and group naming
+    status: in_progress
+    depends_on:
+      - WP-081
+      - WP-083
+      - WP-084
+      - WP-085
+      - WP-086
+    linked_workpackets:
+      - governance/workpackets/wp-089-match-unnamed-face-groups-v1.yaml
+    scope:
+      - regenerable unnamed face groups in the shared SurrealDB store, bound to model generation and a versioned grouping policy
+      - incremental resumable background grouping that reuses the nearest-neighbour index, the conservative unnamed kernel, and duplicate and video-track density families
+      - Match Unidentified as paged groups with face crops plus paged ungrouped media
+      - one previewed, bounded, reversible batch action that assigns unassigned faces to a Person
+      - likely People listed first in group naming, display order only
+      - intents, redacted status, inspector fixtures, Manual, and recovery classification
+    outcome: "Planned 2026-11-26 at operator request; refinement with research basis and red team recorded. Operator decisions D-089-1 through D-089-5 decided 2026-11-26, every recommendation accepted: default preset approved, implement before the final WP-087 release proof, Strict default, likely-Person hint added, group names write operator_confirmed with a group-assignment evidence source. Implementation started 2026-11-26 on the operator's instruction ('Start WP-089'). SESSION_WP_BATCH: WP-089. FULL_CARGO_SUITE: DEFERRED_TO_WP_BOUNDARY. 2026-11-27: all planned source, spec 17.10, Manual, and topology text are written and formatter-clean. The operator allowed the missing locked crates to be fetched ('Yes, fetch them'); the library, both binaries and all test targets compile. The 42 focused wp089 tests pass, the inspector passes every Match preset, and the whole library test target passes except two tests that commit 32d6195 left failing. Open: live walkthrough, timing measurements, the full suite at the packet boundary and the adversarial review. An independent static review by three read-only reviewers found one compile error in the test target and seven high findings; those and most medium findings are fixed in source and covered by the passing focused tests where a test exists. Decisions D-089-6 (acceptance wording), D-089-7 (a video face is named with its whole track) and D-089-8 (one confirmation applied in size-bounded steps) were decided 2026-11-27, every recommendation accepted ('Accept D-089-6, D-089-7 and D-089-8'); D-089-7 is built. The calibration dry run on an operator library also waits for a Match-indexed library. 2026-11-27 later: a background-safe live walkthrough on an empty scratch workspace passed. An independent boundary review by three read-only reviewers on tested source found one high finding, that the question of D-089-7 had stated a false track size (at most 18 stored faces; a track keeps up to 600), and further findings in the store, the service and the view; each was checked against the code and the confirmed ones are fixed. D-089-7 was reopened and decided again by the operator as option A ('A: across steps'): a video track is named over several steps of one confirmation, and the store refuses a second Person on a track; built. Proof on the committed source: guarded check of all targets, 58 of 58 focused wp089 tests, release build, and the inspector with every Match preset. Committed for main on the operator's instruction. Still open: calibration dry run and a walkthrough with real groups (need an operator photo folder), timing measurements under the WP-087 protocol, the full suite at the packet boundary (two tests left failing by commit 32d6195), and a second review of the post-review changes."
 
   - id: BACKLOG
     title: Field-feedback backlog (LoRA curation + platform) - work-packet stubs

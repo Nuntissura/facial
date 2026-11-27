@@ -1345,6 +1345,14 @@ fn command_kind_from_flags(
         }),
         "match_settings_manage_people" => Ok(CommandKind::MatchSettingsManagePeople),
         "match_runtime_diagnostics" => Ok(CommandKind::MatchRuntimeDiagnostics),
+        // WP-089: without --threshold the four provisional calibration points
+        // are compared in one read-only report.
+        "match_grouping_dry_run" => Ok(CommandKind::MatchGroupingDryRun {
+            link_similarities: review
+                .threshold
+                .map_or_else(|| vec![0.50, 0.55, 0.60, 0.65], |value| vec![value]),
+            seed_limit: None,
+        }),
         "match_editor_autocomplete" => {
             let request = api::MatchEditorAutocompleteRequest {
                 query: need(review.media_query, "--query")?,
@@ -1425,12 +1433,17 @@ CONVENIENCE KINDS:\n\
                                           exact live UI PNG; Match pixels require explicit authorization\n\
   match-acceleration-probe --manifest PATH --image PATH [--samples N] [--cpu-only | --cpu-two-thread]    CPU baseline or separate CPU/CUDA candidate probe\n\
   match_cluster_review --path REQUEST.json    explicit read-only clustering policy and Face IDs\n\
+  match_grouping_dry_run [--threshold X]  read-only unnamed-grouping calibration counts; no GUI running\n\
+                                          default compares link similarity 0.50, 0.55, 0.60, 0.65\n\
   match_media_context_get --path REQUEST.json  read stored review context and provenance\n\
   match_media_context_replace --path REQUEST.json  explicit revision-checked context replacement\n\
   match_intent --action ACTION [--id ID] [--target-id ID] [--name NAME] [--alias TEXT ...] [--path DIR]\n\
                [--exclude REL ...] [--expected-revision N] [--cover-media-key KEY]\n\
-               [--hidden|--not-hidden] [--favorite|--not-favorite]\n\
+               [--hidden|--not-hidden] [--favorite|--not-favorite] [--offset N]\n\
                                           live Match catalog, gallery, root, and job intent\n\
+               unnamed groups: open_groups | open_ungrouped | open_group --id GROUP_ID (paged by --offset)\n\
+               group_request --id GROUP_ID (--target-id PERSON_ID | --name ignore_face|not_a_face)\n\
+                                          preview-only batch payload for the next 1,024 faces\n\
   media_meta_get --path PATH             notes/tags/labels/favorite for one file\n\
   media_meta_set --path PATH [--notes TEXT] [--tags a,b] [--label ID_OR_NAME]  legacy exclusive-label setter\n\
   media_meta_list [--tag TAG] [--label LABEL]   all rows with metadata (+ tag vocab)\n\
@@ -1820,6 +1833,71 @@ mod tests {
             assert!(command.command.is_ui_intent());
             assert_eq!(command.command.id_str(), kind);
         }
+    }
+
+    #[test]
+    fn wp089_grouping_dry_run_and_group_intent_convenience_commands_parse() {
+        let default = build_command_from_flags("match_grouping_dry_run", &[]).unwrap();
+        assert!(matches!(
+            default.command,
+            CommandKind::MatchGroupingDryRun {
+                link_similarities,
+                seed_limit: None,
+            } if link_similarities == [0.50, 0.55, 0.60, 0.65]
+        ));
+        let single = build_command_from_flags(
+            "match_grouping_dry_run",
+            &["--threshold".into(), "0.6".into()],
+        )
+        .unwrap();
+        assert!(matches!(
+            single.command,
+            CommandKind::MatchGroupingDryRun {
+                link_similarities,
+                seed_limit: None,
+            } if link_similarities == [0.6]
+        ));
+        let request = build_command_from_flags(
+            "match_intent",
+            &[
+                "--action".into(),
+                "group_request".into(),
+                "--id".into(),
+                "ugroup-1".into(),
+                "--target-id".into(),
+                "person-1".into(),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            request.command,
+            CommandKind::MatchIntent {
+                action,
+                id: Some(id),
+                target_id: Some(target),
+                ..
+            } if action == "group_request" && id == "ugroup-1" && target == "person-1"
+        ));
+        let page = build_command_from_flags(
+            "match_intent",
+            &[
+                "--action".into(),
+                "open_group".into(),
+                "--id".into(),
+                "ugroup-1".into(),
+                "--offset".into(),
+                "256".into(),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            page.command,
+            CommandKind::MatchIntent {
+                action,
+                offset: Some(256),
+                ..
+            } if action == "open_group"
+        ));
     }
 
     #[test]

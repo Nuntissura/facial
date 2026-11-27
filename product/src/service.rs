@@ -31,6 +31,8 @@ use crate::{
 #[cfg(test)]
 #[path = "match_cpu_throughput_tests.rs"]
 mod match_cpu_throughput_tests;
+#[path = "service_match_groups.rs"]
+mod match_groups;
 #[cfg(test)]
 #[path = "match_pipeline_tests.rs"]
 mod match_pipeline_tests;
@@ -187,6 +189,7 @@ fn match_batch_action(
         Action::IgnoreFace => Batch::IgnoreFace,
         Action::NotAFace => Batch::NotAFace,
         Action::DeleteFaceAnalysis => Batch::DeleteFaceAnalysis,
+        Action::AssignPerson => Batch::AssignPerson,
         _ => return None,
     })
 }
@@ -510,6 +513,17 @@ struct MatchStoreRuntime {
     pending_index_jobs: std::collections::BTreeSet<String>,
     index_workers: std::collections::BTreeMap<String, std::thread::JoinHandle<()>>,
     last_cpu_executor_acknowledgement: Option<crate::match_worker::CpuExecutorAcknowledgement>,
+    /// WP-089: one unnamed-group worker with a lost-wake-free rerun flag.
+    grouping_active: bool,
+    grouping_wake: bool,
+    grouping_worker: Option<std::thread::JoinHandle<()>>,
+    /// A trigger whose durable request could not be written yet.
+    grouping_request_owed: bool,
+    /// Something in this session was allowed to start grouping. Until then
+    /// a pass left pending by an earlier session stays where it is.
+    grouping_armed: bool,
+    /// Closed failure code of the worker's last stop, when it was an error.
+    grouping_failure_code: Option<String>,
 }
 
 impl MatchStoreRuntime {
@@ -526,6 +540,12 @@ impl MatchStoreRuntime {
             pending_index_jobs: std::collections::BTreeSet::new(),
             index_workers: std::collections::BTreeMap::new(),
             last_cpu_executor_acknowledgement: None,
+            grouping_active: false,
+            grouping_wake: false,
+            grouping_worker: None,
+            grouping_request_owed: false,
+            grouping_armed: false,
+            grouping_failure_code: None,
         }
     }
 }
@@ -572,6 +592,8 @@ fn start_match_store_initialization(runtime: &Arc<Mutex<MatchStoreRuntime>>) -> 
                 return;
             }
             state.initializing = false;
+            // WP-089: initialization never starts unnamed grouping. It is lazy
+            // and is reached from ordinary Media reads and read-only commands.
             match result {
                 Ok(store) => {
                     state.store =
@@ -608,8 +630,11 @@ fn cancel_match_store_runtime(
         state.initializing = false;
         let mut workers = state.worker.take().into_iter().collect::<Vec<_>>();
         workers.extend(std::mem::take(&mut state.index_workers).into_values());
+        workers.extend(state.grouping_worker.take());
         state.active_index_jobs.clear();
         state.pending_index_jobs.clear();
+        state.grouping_active = false;
+        state.grouping_wake = false;
         workers
     } else {
         Vec::new()
@@ -649,6 +674,14 @@ fn require_match_index_workers_quiescent(
     if workers_present {
         return Err(
             "Match maintenance requires Pause all and no active/pending index workers".to_string(),
+        );
+    }
+    // WP-089: once paused, an admitted grouping unit ends within its safe
+    // unit; a worker that does not settle fails maintenance closed.
+    if !match_groups::wait_for_match_grouping_settle(runtime) {
+        return Err(
+            "Match maintenance requires the unnamed-group worker to settle after Pause all"
+                .to_string(),
         );
     }
     Ok(())
@@ -3154,16 +3187,21 @@ impl FacialService {
                         recovery_path.display()
                     )
                 })?;
+                // WP-089: imported names take faces out of the unassigned
+                // pool and replaced ones return to it.
+                match_groups::request_match_grouping(&self.match_store, &store);
                 Ok(json!({
                     "receipt": receipt.summary(),
                     "rollback_bundle": recovery,
                 }))
             }
-            Action::IdentityImportRollback => match_maintenance_value(
-                store
+            Action::IdentityImportRollback => {
+                let summary = store
                     .rollback_identity_bundle_import_file(path()?, &request.relocations, token()?)?
-                    .summary(),
-            ),
+                    .summary();
+                match_groups::request_match_grouping(&self.match_store, &store);
+                match_maintenance_value(summary)
+            }
             Action::XmpExportPreview => match_maintenance_value(
                 store.preview_mwg_xmp_sidecar(
                     request
@@ -3199,19 +3237,35 @@ impl FacialService {
                 if preview.preview_id != token()? {
                     return Err("stale or mismatched rebuild_match_analysis token".to_string());
                 }
-                match_maintenance_value(store.rebuild_match_analysis(&preview)?)
+                // WP-089: cached face crops are regenerable analysis output;
+                // the receipt states whether every one of them was removed.
+                let mut receipt = match_maintenance_value(store.rebuild_match_analysis(&preview)?)?;
+                self.purge_match_face_crops_into(&mut receipt);
+                Ok(receipt)
             }
             Action::ClearAllMatchDataPreview => {
                 match_maintenance_value(store.preview_clear_all_match_data(path()?)?)
             }
             Action::ClearAllMatchData => {
-                match_maintenance_value(store.clear_all_match_data_file(path()?, token()?)?)
+                let mut receipt =
+                    match_maintenance_value(store.clear_all_match_data_file(path()?, token()?)?)?;
+                self.purge_match_face_crops_into(&mut receipt);
+                Ok(receipt)
             }
-            Action::RestoreRecoveryBundle => match_maintenance_value(
-                store
-                    .restore_clear_recovery_bundle(path()?, &request.relocations, token()?)?
-                    .summary(),
+            Action::RegroupUnnamed => {
+                self.match_regroup_unnamed(request.preset.as_deref(), request.confirmed)
+            }
+            Action::GroupingDryRun => self.match_grouping_dry_run(
+                &request.link_similarities,
+                request.seed_limit.unwrap_or(20_000) as usize,
             ),
+            Action::RestoreRecoveryBundle => {
+                let summary = store
+                    .restore_clear_recovery_bundle(path()?, &request.relocations, token()?)?
+                    .summary();
+                match_groups::request_match_grouping(&self.match_store, &store);
+                match_maintenance_value(summary)
+            }
         }
     }
 
@@ -3488,6 +3542,16 @@ impl FacialService {
                         return Err("video correction preview expired or changed".into());
                     }
                     let receipt = store.apply_video_track_correction(&preview)?;
+                    // WP-089: removing a Person from a track frees its faces.
+                    if preview.batch.as_ref().is_some_and(|batch| {
+                        batch.action == crate::match_store::BatchCorrectionAction::RemoveAssignment
+                    }) {
+                        match_groups::request_match_grouping(&self.match_store, &store);
+                    }
+                    match_groups::continue_match_grouping_after_correction(
+                        &self.match_store,
+                        &store,
+                    );
                     Ok(json!({"action_id": action_id, "receipt": receipt}))
                 }
             }
@@ -3541,6 +3605,12 @@ impl FacialService {
                         return Err("video split preview expired or changed".into());
                     }
                     let receipt = store.apply_video_track_split(&preview)?;
+                    // WP-089: a split takes the track's faces out of their
+                    // groups; they are grouped again as the new tracks.
+                    match_groups::continue_match_grouping_after_correction(
+                        &self.match_store,
+                        &store,
+                    );
                     Ok(json!({"action_id": action_id, "receipt": receipt}))
                 }
             }
@@ -3757,7 +3827,10 @@ impl FacialService {
     ) -> Result<serde_json::Value, String> {
         let action = match_batch_action(request.action)
             .ok_or("unsupported Match batch correction preflight action")?;
-        if request.face_ids.len() < 2
+        // WP-089: assigning unassigned faces is always a previewed batch.
+        let single_face_batch = action == crate::match_store::BatchCorrectionAction::AssignPerson;
+        if (request.face_ids.len() < 2 && !single_face_batch)
+            || request.face_ids.is_empty()
             || request.operation_id.is_some()
             || request.batch_preview.is_some()
             || request.confirmed
@@ -4213,7 +4286,7 @@ impl FacialService {
                 )?,
             ),
             action => {
-                if request.face_ids.len() > 1 {
+                if request.face_ids.len() > 1 || action == Action::AssignPerson {
                     let expected_action = match_batch_action(action)
                         .ok_or("batch Look placement is not supported; select one face")?;
                     let preview = request
@@ -4262,6 +4335,13 @@ impl FacialService {
                         );
                     }
                     let receipt = store.apply_batch_correction(preview)?;
+                    if match_groups::correction_frees_faces(request.action) {
+                        match_groups::request_match_grouping(&self.match_store, &store);
+                    }
+                    match_groups::continue_match_grouping_after_correction(
+                        &self.match_store,
+                        &store,
+                    );
                     return serde_json::to_value(receipt).map_err(|error| error.to_string());
                 }
                 let face_id = one_face()?;
@@ -4321,6 +4401,7 @@ impl FacialService {
                         &fence,
                     )?,
                     Action::ManualFace
+                    | Action::AssignPerson
                     | Action::MergePeople
                     | Action::SplitPerson
                     | Action::RemovePerson
@@ -4330,6 +4411,12 @@ impl FacialService {
             }
         }
         .map_err(|error| error.to_string())?;
+        // WP-089: faces returned to the unassigned pool are regrouped, and
+        // so is a face a correction took out of its group without a Person.
+        if match_groups::correction_frees_faces(request.action) {
+            match_groups::request_match_grouping(&self.match_store, &store);
+        }
+        match_groups::continue_match_grouping_after_correction(&self.match_store, &store);
         Ok(value)
     }
 
@@ -4468,6 +4555,18 @@ impl FacialService {
                             eprintln!("Match indexing worker {} failed: {}", worker_job_id, error);
                         }
                     }
+                    // WP-089: once this worker has stopped for the job, faces it
+                    // committed are grouped, whether the job completed, ended
+                    // partial, failed, or was cancelled or paused.
+                    if worker_store.job(&worker_job_id).is_ok_and(|job| {
+                        job.completed > 0
+                            && matches!(
+                                job.lifecycle.as_str(),
+                                "completed" | "partial" | "failed" | "cancelled" | "paused"
+                            )
+                    }) {
+                        match_groups::request_match_grouping(&worker_runtime, &worker_store);
+                    }
                     let rerun = worker_runtime
                         .lock()
                         .map(|mut runtime| {
@@ -4524,24 +4623,36 @@ impl FacialService {
         store: crate::match_store::MatchStore,
         coordinator: Arc<crate::media_io::MediaIoCoordinator>,
     ) -> Result<(), String> {
-        for mut job in store.jobs()? {
-            let lifecycle = job.lifecycle()?;
-            if !store.can_attempt_automatic(lifecycle)? {
-                continue;
+        let jobs = (|| -> Result<(), String> {
+            for mut job in store.jobs()? {
+                let lifecycle = job.lifecycle()?;
+                if !store.can_attempt_automatic(lifecycle)? {
+                    continue;
+                }
+                if lifecycle == crate::match_store::JobLifecycle::Queued {
+                    job = store.set_job_lifecycle(
+                        &job.job_id,
+                        crate::match_store::JobLifecycle::Running,
+                    )?;
+                }
+                if matches!(
+                    job.lifecycle()?,
+                    crate::match_store::JobLifecycle::Running
+                        | crate::match_store::JobLifecycle::Retrying
+                ) {
+                    self.spawn_match_job_worker(
+                        store.clone(),
+                        &job.job_id,
+                        Arc::clone(&coordinator),
+                    )?;
+                }
             }
-            if lifecycle == crate::match_store::JobLifecycle::Queued {
-                job = store
-                    .set_job_lifecycle(&job.job_id, crate::match_store::JobLifecycle::Running)?;
-            }
-            if matches!(
-                job.lifecycle()?,
-                crate::match_store::JobLifecycle::Running
-                    | crate::match_store::JobLifecycle::Retrying
-            ) {
-                self.spawn_match_job_worker(store.clone(), &job.job_id, Arc::clone(&coordinator))?;
-            }
-        }
-        Ok(())
+            Ok(())
+        })();
+        // WP-089: resume, hold removal and recovery continue a pending pass,
+        // also when an index job could not be restarted.
+        match_groups::resume_match_grouping(&self.match_store, &store);
+        jobs
     }
 
     pub fn match_control_job(
@@ -4565,7 +4676,16 @@ impl FacialService {
         let store = self.ready_match_store()?;
         let job = store.control_job(job_id, action)?;
         if matches!(action, "resume" | "retry") {
+            // WP-089: a per-job resume can clear the recovery hold that also
+            // stopped unnamed grouping. It is an explicit operator resume.
+            match_groups::arm_match_grouping(&self.match_store);
+            match_groups::resume_match_grouping(&self.match_store, &store);
             self.spawn_match_job_worker(store, &job.job_id, coordinator)?;
+        } else if action == "cancel" && job.completed > 0 {
+            // WP-089: a job cancelled while no worker ran for it, for
+            // example while Match was paused, has no worker left to queue
+            // the pass for the faces it already analysed.
+            match_groups::request_match_grouping(&self.match_store, &store);
         }
         serde_json::to_value(job).map_err(|error| error.to_string())
     }
@@ -4615,6 +4735,9 @@ impl FacialService {
             context,
         )?;
         if !paused {
+            // WP-089: Resume all is an explicit operator resume of Match
+            // work, so a pass left pending by an earlier session continues.
+            match_groups::arm_match_grouping(&self.match_store);
             self.reconcile_match_job_workers(store, coordinator)?;
         }
         Ok(())
@@ -8713,7 +8836,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn test_root(name: &str) -> PathBuf {
+    pub(super) fn test_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "facial_service_test_{}_{}",
             name,
@@ -8723,7 +8846,7 @@ mod tests {
         root
     }
 
-    fn test_config(root: &Path, copy_location: Option<PathBuf>) -> AppConfig {
+    pub(super) fn test_config(root: &Path, copy_location: Option<PathBuf>) -> AppConfig {
         AppConfig {
             settings_path_override: None,
             repo_root: root.to_path_buf(),
@@ -8771,6 +8894,9 @@ mod tests {
             expected_digest: None,
             confirmation_token: None,
             conflict_policy: None,
+            preset: None,
+            link_similarities: Vec::new(),
+            seed_limit: None,
             confirmed: false,
         };
         let source_root = test_root("match_identity_maintenance_source");

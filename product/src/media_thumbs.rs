@@ -66,11 +66,124 @@ pub enum ThumbOutcome {
     Failed { key: ThumbKey, reason: String },
 }
 
-/// Cache/request key: absolute path + target edge.
+/// Cache/request key: absolute path + target edge, plus an optional crop.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct ThumbKey {
     pub path: String,
     pub edge: u16,
+    /// WP-089: `None` is the ordinary whole-image thumbnail. `Some` cuts one
+    /// rectangle out of the still image, or out of one exact video frame,
+    /// before resizing; a still crop is oriented after it is cut.
+    pub crop: Option<ThumbCrop>,
+}
+
+/// Sub-directory of the thumbnail cache that holds only face crops, so the
+/// regenerable crops can be purged without touching ordinary thumbnails.
+pub const FACE_CROP_CACHE_DIR: &str = "face-crops";
+/// Margin added around a face box on every side, as a fraction of the box.
+pub const FACE_CROP_MARGIN: f32 = 0.30;
+
+/// The exact video frame a face crop is cut from: the stored observation's
+/// presentation timestamp, its time base, and its stream.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ThumbVideoFrame {
+    pub pts: i64,
+    pub numerator: u32,
+    pub denominator: u32,
+    pub stream_index: u32,
+}
+
+/// Crop rectangle in the un-oriented source image, in 1/10000 units of its
+/// width and height: the coordinates Match stores face boxes in. Integer
+/// units keep the key hashable and deterministic.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ThumbCrop {
+    pub left: u16,
+    pub top: u16,
+    pub width: u16,
+    pub height: u16,
+    /// `Some` for a video source: the rectangle is relative to that frame.
+    pub frame: Option<ThumbVideoFrame>,
+}
+
+impl ThumbCrop {
+    const UNITS: f32 = 10_000.0;
+
+    /// Build a crop from a normalized `[left, top, width, height]` face box,
+    /// widened by `margin` and clamped to the image. Returns `None` for a
+    /// box that is not finite, empty, or outside the image.
+    pub fn from_normalized(bounds: [f32; 4], margin: f32) -> Option<Self> {
+        let [left, top, width, height] = bounds;
+        if !bounds.iter().all(|value| value.is_finite())
+            || !margin.is_finite()
+            || margin < 0.0
+            || width <= 0.0
+            || height <= 0.0
+            || left < 0.0
+            || top < 0.0
+            || left + width > 1.0001
+            || top + height > 1.0001
+        {
+            return None;
+        }
+        let x0 = (left - width * margin).max(0.0);
+        let y0 = (top - height * margin).max(0.0);
+        let x1 = (left + width * (1.0 + margin)).min(1.0);
+        let y1 = (top + height * (1.0 + margin)).min(1.0);
+        let unit = |value: f32| (value * Self::UNITS).round().clamp(0.0, Self::UNITS) as u16;
+        let crop = Self {
+            left: unit(x0),
+            top: unit(y0),
+            width: unit(x1 - x0),
+            height: unit(y1 - y0),
+            frame: None,
+        };
+        (crop.width > 0 && crop.height > 0).then_some(crop)
+    }
+
+    /// The same rectangle, taken from one exact frame of a video source.
+    pub fn at_video_frame(mut self, frame: ThumbVideoFrame) -> Self {
+        self.frame = Some(frame);
+        self
+    }
+
+    /// Pixel rectangle inside an image of the given oriented size.
+    fn pixels(self, image_width: u32, image_height: u32) -> Option<(u32, u32, u32, u32)> {
+        if image_width == 0 || image_height == 0 {
+            return None;
+        }
+        let scale = |units: u16, extent: u32| {
+            ((f64::from(units) / f64::from(Self::UNITS)) * f64::from(extent)).round() as u32
+        };
+        let x = scale(self.left, image_width).min(image_width - 1);
+        let y = scale(self.top, image_height).min(image_height - 1);
+        let width = scale(self.width, image_width).clamp(1, image_width - x);
+        let height = scale(self.height, image_height).clamp(1, image_height - y);
+        Some((x, y, width, height))
+    }
+}
+
+/// Remove every cached face crop of a workspace. Ordinary thumbnails live
+/// outside this directory and are untouched. Returns the files removed.
+pub fn purge_face_crop_cache(workspace_root: &Path) -> Result<u64, String> {
+    purge_face_crop_dir(&ThumbnailEngine::cache_root(workspace_root).join(FACE_CROP_CACHE_DIR))
+}
+
+fn purge_face_crop_dir(root: &Path) -> Result<u64, String> {
+    let metadata = match std::fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("inspect face-crop cache: {error}")),
+    };
+    // Never follow a link out of the app-owned cache.
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("face-crop cache is not an app-owned directory".to_string());
+    }
+    let mut entries = Vec::new();
+    collect_cache_files(root, &mut entries);
+    let removed = entries.len() as u64;
+    std::fs::remove_dir_all(root).map_err(|error| format!("purge face-crop cache: {error}"))?;
+    Ok(removed)
 }
 
 struct Job {
@@ -178,6 +291,11 @@ struct EngineShared {
     root_identity: RootIdentity,
     stats: ThumbStats,
     repaint: Box<dyn Fn() + Send + Sync>,
+    /// WP-089: bumped by every face-crop purge. A crop job that started
+    /// before a purge never writes its cache file after it; the writer and
+    /// the purge take `crop_cache` so the two cannot interleave.
+    crop_epoch: AtomicU64,
+    crop_cache: Mutex<()>,
 }
 
 /// Async thumbnail engine. Owned by the UI; workers shut down on drop.
@@ -282,6 +400,8 @@ impl ThumbnailEngine {
             root_identity,
             stats: ThumbStats::default(),
             repaint,
+            crop_epoch: AtomicU64::new(0),
+            crop_cache: Mutex::new(()),
         });
         let mut workers = Vec::new();
         for index in 0..worker_count {
@@ -337,6 +457,20 @@ impl ThumbnailEngine {
         generation
     }
 
+    /// Cancel queued work and return the job that purges this workspace's
+    /// cached face crops (WP-089). The returned closure does the filesystem
+    /// work and belongs on a background thread. A crop job that started
+    /// before this call never writes a file after the purge has run.
+    pub fn face_crop_purger(&self) -> impl FnOnce() -> Result<u64, String> + Send + 'static {
+        self.bump_generation();
+        self.shared.crop_epoch.fetch_add(1, Ordering::SeqCst);
+        let shared = Arc::clone(&self.shared);
+        move || {
+            let _writers = shared.crop_cache.lock();
+            purge_face_crop_dir(&shared.cache_root.join(FACE_CROP_CACHE_DIR))
+        }
+    }
+
     /// Queue a thumbnail request. A visible request promotes the same key from
     /// queued/pending prefetch work instead of being rejected by dedupe. Once
     /// decoding has begun, ownership stays bounded to that one operation and
@@ -344,10 +478,41 @@ impl ThumbnailEngine {
     /// Memoized failures are not retried. Returns true for a new or promoted
     /// job and false for an unchanged duplicate/active reuse.
     pub fn request(&mut self, path: &str, edge: u16, priority: ThumbPriority) -> bool {
-        let key = ThumbKey {
-            path: path.to_string(),
-            edge,
-        };
+        self.request_key(
+            ThumbKey {
+                path: path.to_string(),
+                edge,
+                crop: None,
+            },
+            priority,
+        )
+    }
+
+    /// Queue one face crop (WP-089). A still image takes a plain rectangle; a
+    /// video source needs the exact frame the face was observed on. Any other
+    /// combination is refused and the caller shows a placeholder.
+    pub fn request_crop(
+        &mut self,
+        path: &str,
+        edge: u16,
+        crop: ThumbCrop,
+        priority: ThumbPriority,
+    ) -> bool {
+        if is_video_source(path) != crop.frame.is_some() {
+            return false;
+        }
+        self.request_key(
+            ThumbKey {
+                path: path.to_string(),
+                edge,
+                crop: Some(crop),
+            },
+            priority,
+        )
+    }
+
+    fn request_key(&mut self, key: ThumbKey, priority: ThumbPriority) -> bool {
+        let path = key.path.as_str();
         if self.failed.contains_key(&key) {
             return false;
         }
@@ -484,8 +649,14 @@ impl ThumbnailEngine {
             .get(&ThumbKey {
                 path: path.to_string(),
                 edge,
+                crop: None,
             })
             .map(String::as_str)
+    }
+
+    /// Whether a keyed request, such as a face crop, has a memoized failure.
+    pub fn key_failed(&self, key: &ThumbKey) -> bool {
+        self.failed.contains_key(key)
     }
 
     /// Clear failure memos (workspace switch / explicit refresh).
@@ -754,7 +925,7 @@ fn worker_loop(shared: Arc<EngineShared>, tx: mpsc::Sender<ThumbOutcome>, kind: 
         // A visible request can promote a coordinator-waiting prefetch. The
         // worker cancels and re-enqueues at visible priority; at most one
         // worker ever owns this key.
-        let (permit, class) = loop {
+        let (permit, class, crop_epoch) = loop {
             let desired = {
                 let mut queues = match shared.queues.lock() {
                     Ok(queues) => queues,
@@ -820,6 +991,8 @@ fn worker_loop(shared: Arc<EngineShared>, tx: mpsc::Sender<ThumbOutcome>, kind: 
                             return;
                         }
                     };
+                    // WP-089: read before the generation, see `face_crop_purger`.
+                    let crop_epoch = shared.crop_epoch.load(Ordering::SeqCst);
                     let current = shared.generation.load(Ordering::SeqCst);
                     if queues.shutdown {
                         remove_job_state(&mut queues, &job.key, job.id);
@@ -847,7 +1020,7 @@ fn worker_loop(shared: Arc<EngineShared>, tx: mpsc::Sender<ThumbOutcome>, kind: 
                         continue;
                     }
                     state.phase = JobPhase::Decoding;
-                    break (permit, class);
+                    break (permit, class, crop_epoch);
                 }
                 Err(_) => {
                     let mut queues = match shared.queues.lock() {
@@ -874,7 +1047,7 @@ fn worker_loop(shared: Arc<EngineShared>, tx: mpsc::Sender<ThumbOutcome>, kind: 
             }
         };
 
-        let outcome = produce_thumbnail(&shared, &job.key, class);
+        let outcome = produce_thumbnail(&shared, &job.key, class, crop_epoch);
         let shutdown = shared
             .queues
             .lock()
@@ -956,7 +1129,14 @@ fn cancel_pending_io(shared: &EngineShared, predicate: impl Fn(&PendingIo) -> bo
 
 /// Decode-or-load one thumbnail: disk cache first, else full decode + resize +
 /// cache write. All failures become `Failed` outcomes (memoized by the UI).
-fn produce_thumbnail(shared: &EngineShared, key: &ThumbKey, class: WorkClass) -> ThumbOutcome {
+/// `crop_epoch` is the purge epoch the worker read before it last checked
+/// the job's generation; a face crop is cached only while it still holds.
+fn produce_thumbnail(
+    shared: &EngineShared,
+    key: &ThumbKey,
+    class: WorkClass,
+    crop_epoch: u64,
+) -> ThumbOutcome {
     let fs_started = Instant::now();
     let metadata_result = std::fs::metadata(&key.path);
     record_filesystem_timing(shared, class, fs_started.elapsed());
@@ -975,15 +1155,27 @@ fn produce_thumbnail(shared: &EngineShared, key: &ThumbKey, class: WorkClass) ->
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let cache_path = cache_path_for_root(
-        &shared.cache_root,
-        &shared.root_identity,
-        &shared.source_root,
-        &key.path,
-        mtime,
-        meta.len(),
-        key.edge,
-    );
+    let cache_path = match key.crop {
+        None => cache_path_for_root(
+            &shared.cache_root,
+            &shared.root_identity,
+            &shared.source_root,
+            &key.path,
+            mtime,
+            meta.len(),
+            key.edge,
+        ),
+        Some(crop) => face_crop_cache_path(
+            &shared.cache_root,
+            &shared.root_identity,
+            &shared.source_root,
+            &key.path,
+            mtime,
+            meta.len(),
+            key.edge,
+            crop,
+        ),
+    };
 
     // Disk hit: cached thumbs are pre-rotated and pre-sized.
     let cache_read_started = Instant::now();
@@ -1007,6 +1199,17 @@ fn produce_thumbnail(shared: &EngineShared, key: &ThumbKey, class: WorkClass) ->
     }
 
     shared.stats.decodes.fetch_add(1, Ordering::Relaxed);
+    if let Some(crop) = key.crop.filter(|_| is_video_source(&key.path)) {
+        let extract_started = Instant::now();
+        let outcome = produce_video_face_crop(shared, key, crop, &cache_path, class, crop_epoch);
+        record_timing(
+            &shared.stats.video_extract_total_us,
+            &shared.stats.video_extract_max_us,
+            extract_started.elapsed(),
+        );
+        record_filesystem_timing(shared, class, extract_started.elapsed());
+        return outcome;
+    }
     if is_video_source(&key.path) {
         let extract_started = Instant::now();
         let outcome = produce_video_thumbnail(shared, key, &cache_path, class);
@@ -1039,14 +1242,30 @@ fn produce_thumbnail(shared: &EngineShared, key: &ThumbKey, class: WorkClass) ->
             }
         }
     };
-    let oriented = apply_exif_orientation(img, exif_orientation(&bytes));
+    let orientation = exif_orientation(&bytes);
+    let oriented = match key.crop {
+        None => apply_exif_orientation(img, orientation),
+        Some(crop) => match crop_then_orient(img, crop, orientation) {
+            Some(cut) => cut,
+            None => {
+                return ThumbOutcome::Failed {
+                    key: key.clone(),
+                    reason: "face crop is outside the image".to_string(),
+                }
+            }
+        },
+    };
     let thumb = oriented.thumbnail(key.edge as u32, key.edge as u32);
 
+    // A face crop is cached only while no purge has run since this job
+    // started. The purge holds the same lock, so no crop lands after it.
+    let _crop_writer = key.crop.is_some().then(|| shared.crop_cache.lock());
+    let may_cache = key.crop.is_none() || shared.crop_epoch.load(Ordering::SeqCst) == crop_epoch;
     // Best-effort cache write via temp+rename (atomic on same volume).
     // Tmp name carries pid + a process-wide counter: same-key work is already
     // deduped by the job lifecycle map, but distinct keys can share a shard,
     // and a second process may target the same cache.
-    if let Some(parent) = cache_path.parent() {
+    if let Some(parent) = cache_path.parent().filter(|_| may_cache) {
         static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
         let _ = std::fs::create_dir_all(parent);
         let tmp = cache_path.with_extension(format!(
@@ -1202,6 +1421,73 @@ fn produce_video_thumbnail(
     }
 }
 
+/// Cut one face crop out of the video frame its observation was detected on
+/// (WP-089). The Match decoder returns a frame only when its presentation
+/// timestamp and time base equal the stored ones, so a replaced or re-encoded
+/// source fails closed instead of showing another frame's pixels.
+fn produce_video_face_crop(
+    shared: &EngineShared,
+    key: &ThumbKey,
+    crop: ThumbCrop,
+    cache_path: &Path,
+    class: WorkClass,
+    crop_epoch: u64,
+) -> ThumbOutcome {
+    let failed = |reason: String| ThumbOutcome::Failed {
+        key: key.clone(),
+        reason,
+    };
+    // The same bounds as an ordinary video thumbnail: this worker is the
+    // only visible-video worker, so one stalled source must not hold it.
+    let wait = if class == WorkClass::Visible {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(5)
+    };
+    let Some(frame) = crop.frame else {
+        return failed("video face crop requires a frame time".to_string());
+    };
+    let time = crate::match_video::VideoTime {
+        pts: frame.pts,
+        numerator: frame.numerator,
+        denominator: frame.denominator,
+    };
+    let sample = match crate::match_video_decode::decode_exact_sample_within(
+        Path::new(&key.path),
+        time,
+        frame.stream_index,
+        wait,
+    ) {
+        Ok(Some(sample)) => sample,
+        Ok(None) => return failed("video frame is past the end of the source".to_string()),
+        Err(error) => return failed(error),
+    };
+    let image = match image::load_from_memory_with_format(&sample.encoded, image::ImageFormat::Pnm)
+    {
+        Ok(image) => image,
+        Err(error) => return failed(format!("decode video frame: {error}")),
+    };
+    let Some((x, y, width, height)) = crop.pixels(image.width(), image.height()) else {
+        return failed("face crop is outside the frame".to_string());
+    };
+    let thumb = image
+        .crop_imm(x, y, width, height)
+        .thumbnail(key.edge as u32, key.edge as u32);
+    {
+        let _crop_writer = shared.crop_cache.lock();
+        if shared.crop_epoch.load(Ordering::SeqCst) == crop_epoch {
+            write_cached_jpeg(&thumb, cache_path);
+        }
+    }
+    let rgba = thumb.to_rgba8();
+    ThumbOutcome::Ready(ThumbPixels {
+        key: key.clone(),
+        width: rgba.width() as usize,
+        height: rgba.height() as usize,
+        rgba: rgba.into_raw(),
+    })
+}
+
 fn run_ffmpeg_frame(
     ffmpeg: &Path,
     source: &Path,
@@ -1336,6 +1622,50 @@ pub fn cache_path_for_root(
     cache_root.join(&hex[..2]).join(format!("{hex}.jpg"))
 }
 
+/// Cache file for one face crop (WP-089). The key extends the ordinary
+/// thumbnail identity with the crop rectangle, and the file lives under
+/// [`FACE_CROP_CACHE_DIR`] so crops can be purged as one regenerable set.
+#[allow(clippy::too_many_arguments)]
+pub fn face_crop_cache_path(
+    cache_root: &Path,
+    root_identity: &RootIdentity,
+    source_root: &Path,
+    source_path: &str,
+    mtime: u64,
+    size: u64,
+    edge: u16,
+    crop: ThumbCrop,
+) -> PathBuf {
+    let whole = cache_path_for_root(
+        cache_root,
+        root_identity,
+        source_root,
+        source_path,
+        mtime,
+        size,
+        edge,
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(whole.file_stem().unwrap_or_default().as_encoded_bytes());
+    hasher.update(b"|crop|");
+    for value in [crop.left, crop.top, crop.width, crop.height] {
+        hasher.update(value.to_le_bytes());
+    }
+    if let Some(frame) = crop.frame {
+        hasher.update(b"|frame|");
+        hasher.update(frame.pts.to_le_bytes());
+        for value in [frame.numerator, frame.denominator, frame.stream_index] {
+            hasher.update(value.to_le_bytes());
+        }
+    }
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    cache_root
+        .join(FACE_CROP_CACHE_DIR)
+        .join(&hex[..2])
+        .join(format!("{hex}.jpg"))
+}
+
 fn root_relative_cache_identity(source_root: &Path, source_path: &str) -> String {
     let source = normalize_cache_path(source_path);
     let root = normalize_cache_path(source_root.to_string_lossy().as_ref());
@@ -1376,6 +1706,23 @@ pub(crate) fn exif_orientation(bytes: &[u8]) -> u32 {
         .and_then(|field| field.value.get_uint(0))
         .filter(|v| (1..=8).contains(v))
         .unwrap_or(1)
+}
+
+/// Cut a face crop from the decoded, un-oriented source image and then apply
+/// the Exif orientation to the cut (WP-089). Match stores face boxes
+/// normalized to the un-oriented source pixels, the same coordinates the
+/// Viewer maps to the display, so cropping an already oriented image would
+/// cut the wrong rectangle of every rotated photo.
+fn crop_then_orient(
+    img: image::DynamicImage,
+    crop: ThumbCrop,
+    orientation: u32,
+) -> Option<image::DynamicImage> {
+    let (x, y, width, height) = crop.pixels(img.width(), img.height())?;
+    Some(apply_exif_orientation(
+        img.crop_imm(x, y, width, height),
+        orientation,
+    ))
 }
 
 /// Apply an Exif orientation (1..=8) to a decoded image.
@@ -1478,6 +1825,18 @@ impl<V> TextureLru<V> {
         self.map.drain().map(|(_, v)| v).collect()
     }
 
+    /// Remove every entry whose key matches; returns the removed values.
+    pub fn remove_where(&mut self, matches: impl Fn(&ThumbKey) -> bool) -> Vec<V> {
+        let keys = self
+            .order
+            .iter()
+            .filter(|key| matches(key))
+            .cloned()
+            .collect::<Vec<_>>();
+        self.order.retain(|key| !matches(key));
+        keys.iter().filter_map(|key| self.map.remove(key)).collect()
+    }
+
     fn touch(&mut self, key: &ThumbKey) {
         if let Some(pos) = self.order.iter().position(|k| k == key) {
             let k = self.order.remove(pos).expect("position valid");
@@ -1510,6 +1869,252 @@ mod tests {
         assert!(is_video_source("example.mkv"));
         assert!(!is_video_source("example.jpg"));
         assert!(!is_video_source("example"));
+    }
+
+    fn wait_for_key(
+        engine: &mut ThumbnailEngine,
+        key: &ThumbKey,
+        seconds: u64,
+    ) -> Option<ThumbPixels> {
+        let mut got = None;
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < deadline {
+            engine.drain_ready(8, |pixels| {
+                if pixels.key == *key {
+                    got = Some(pixels);
+                }
+            });
+            if got.is_some() || engine.key_failed(key) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        got
+    }
+
+    fn cached_files(dir: &Path) -> usize {
+        let mut entries = Vec::new();
+        collect_cache_files(dir, &mut entries);
+        entries.len()
+    }
+
+    #[test]
+    fn wp089_face_crop_units_widen_clamp_and_reject_invalid_boxes() {
+        let crop = ThumbCrop::from_normalized([0.4, 0.4, 0.2, 0.2], 0.5).expect("valid box");
+        assert_eq!(
+            (crop.left, crop.top, crop.width, crop.height, crop.frame),
+            (3000, 3000, 4000, 4000, None)
+        );
+        assert_eq!(crop.pixels(200, 100), Some((60, 30, 80, 40)));
+        // The margin never leaves the image.
+        let edge = ThumbCrop::from_normalized([0.0, 0.9, 0.1, 0.1], FACE_CROP_MARGIN)
+            .expect("box at the image edge");
+        assert_eq!((edge.left, edge.top + edge.height), (0, 10_000));
+        assert_eq!(edge.pixels(1, 1), Some((0, 0, 1, 1)));
+        assert_eq!(edge.pixels(0, 10), None);
+        for bounds in [
+            [f32::NAN, 0.1, 0.1, 0.1],
+            [0.1, 0.1, 0.0, 0.1],
+            [0.1, 0.1, 0.1, -0.1],
+            [-0.1, 0.1, 0.1, 0.1],
+            [0.95, 0.1, 0.1, 0.1],
+            [0.1, 0.95, 0.1, 0.1],
+        ] {
+            assert_eq!(ThumbCrop::from_normalized(bounds, FACE_CROP_MARGIN), None);
+        }
+        assert_eq!(ThumbCrop::from_normalized([0.1, 0.1, 0.1, 0.1], -1.0), None);
+    }
+
+    #[test]
+    fn wp089_face_crop_is_cut_in_source_space_before_orientation() {
+        // Source pixels: the face box holds red on its left half and blue on
+        // its right half; everything else is grey.
+        let source =
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(200, 100, |x, y| {
+                match (x, y) {
+                    (120..=139, 20..=59) => image::Rgba([255, 0, 0, 255]),
+                    (140..=159, 20..=59) => image::Rgba([0, 0, 255, 255]),
+                    _ => image::Rgba([128, 128, 128, 255]),
+                }
+            }));
+        let crop = ThumbCrop::from_normalized([0.6, 0.2, 0.2, 0.4], 0.0).expect("valid box");
+        let pixel =
+            |image: &image::DynamicImage, x: u32, y: u32| image.to_rgba8().get_pixel(x, y).0;
+
+        let upright = crop_then_orient(source.clone(), crop, 1).expect("crop inside the image");
+        assert_eq!((upright.width(), upright.height()), (40, 40));
+        assert_eq!(pixel(&upright, 5, 20), [255, 0, 0, 255]);
+        assert_eq!(pixel(&upright, 35, 20), [0, 0, 255, 255]);
+
+        // Orientation 6 turns the picture a quarter clockwise: the source's
+        // left half becomes the top half of the displayed face.
+        let turned = crop_then_orient(source.clone(), crop, 6).expect("crop inside the image");
+        assert_eq!((turned.width(), turned.height()), (40, 40));
+        assert_eq!(pixel(&turned, 20, 5), [255, 0, 0, 255]);
+        assert_eq!(pixel(&turned, 20, 35), [0, 0, 255, 255]);
+        // Cropping the already oriented picture would hit grey background.
+        let wrong = apply_exif_orientation(source, 6);
+        let (x, y, width, height) = crop.pixels(wrong.width(), wrong.height()).unwrap();
+        let wrong = wrong.crop_imm(x, y, width, height);
+        assert_eq!(
+            pixel(&wrong, wrong.width() / 2, wrong.height() / 2),
+            [128, 128, 128, 255]
+        );
+    }
+
+    #[test]
+    fn wp089_still_face_crop_is_cut_cached_apart_and_purged_alone() {
+        let ws = temp_dir("face-crop");
+        let src = ws.join("pair.png");
+        // Left half red, right half blue: the crop must come from the right.
+        image::RgbaImage::from_fn(200, 100, |x, _| {
+            if x < 100 {
+                image::Rgba([255, 0, 0, 255])
+            } else {
+                image::Rgba([0, 0, 255, 255])
+            }
+        })
+        .save(&src)
+        .expect("write fixture");
+        let src_str = src.to_string_lossy().to_string();
+        let crop =
+            ThumbCrop::from_normalized([0.6, 0.2, 0.2, 0.4], FACE_CROP_MARGIN).expect("valid box");
+        let key = ThumbKey {
+            path: src_str.clone(),
+            edge: 64,
+            crop: Some(crop),
+        };
+        let whole = ThumbKey {
+            path: src_str.clone(),
+            edge: 64,
+            crop: None,
+        };
+        let mut engine = ThumbnailEngine::new(&ws, Box::new(|| {}));
+        assert!(engine.request_crop(&src_str, 64, crop, ThumbPriority::Visible));
+        let pixels = wait_for_key(&mut engine, &key, 20).expect("face crop produced");
+        assert!(pixels.width <= 64 && pixels.height <= 64);
+        assert!(
+            pixels.rgba.chunks_exact(4).all(|p| p == [0, 0, 255, 255]),
+            "crop holds only pixels of the requested rectangle"
+        );
+        assert!(engine.request(&src_str, 64, ThumbPriority::Visible));
+        let thumb = wait_for_key(&mut engine, &whole, 20).expect("whole thumbnail produced");
+        assert_eq!((thumb.width, thumb.height), (64, 32));
+        // A still source never takes a video frame.
+        let frame = ThumbVideoFrame {
+            pts: 0,
+            numerator: 1,
+            denominator: 1000,
+            stream_index: 0,
+        };
+        assert!(!engine.request_crop(
+            &src_str,
+            64,
+            crop.at_video_frame(frame),
+            ThumbPriority::Visible
+        ));
+        // The engine's own purge, as the UI runs it after maintenance.
+        let purge = engine.face_crop_purger();
+        drop(engine);
+
+        let cache = ThumbnailEngine::cache_root(&ws);
+        let crops = cache.join(FACE_CROP_CACHE_DIR);
+        assert_eq!(cached_files(&crops), 1);
+        let all_before = cached_files(&cache);
+        assert_eq!(all_before, 2, "one crop and one ordinary thumbnail");
+        assert_eq!(purge(), Ok(1));
+        assert_eq!(cached_files(&crops), 0);
+        assert_eq!(cached_files(&cache), 1, "ordinary thumbnail kept");
+        assert_eq!(purge_face_crop_cache(&ws), Ok(0));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn wp089_video_face_crop_uses_the_exact_observed_frame_when_ffmpeg_is_available() {
+        let Some(ffmpeg) = resolve_ffmpeg() else {
+            return;
+        };
+        let ws = temp_dir("video-face-crop");
+        let src = ws.join("clip.mp4");
+        let mut make = Command::new(&ffmpeg);
+        make.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x2F55E4:s=320x240:d=2",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&src)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            make.creation_flags(0x0800_0000);
+        }
+        assert!(make
+            .status()
+            .expect("generate synthetic video fixture")
+            .success());
+        // The frame identity comes from the Match decoder, exactly as a
+        // stored video observation records it.
+        let sample = crate::match_video_decode::decode_sample(
+            &src,
+            500,
+            crate::match_video_decode::FIRST_VIDEO_STREAM,
+        )
+        .expect("decode fixture frame")
+        .expect("fixture has a frame at 500 ms");
+        let frame = ThumbVideoFrame {
+            pts: sample.time.pts,
+            numerator: sample.time.numerator,
+            denominator: sample.time.denominator,
+            stream_index: sample.stream_index,
+        };
+        let src_str = src.to_string_lossy().to_string();
+        let plain = ThumbCrop::from_normalized([0.25, 0.25, 0.5, 0.25], 0.0).expect("valid box");
+        let crop = plain.at_video_frame(frame);
+        let key = ThumbKey {
+            path: src_str.clone(),
+            edge: 64,
+            crop: Some(crop),
+        };
+        let mut engine = ThumbnailEngine::new(&ws, Box::new(|| {}));
+        assert!(
+            !engine.request_crop(&src_str, 64, plain, ThumbPriority::Visible),
+            "a video crop without its frame is refused"
+        );
+        assert!(engine.request_crop(&src_str, 64, crop, ThumbPriority::Visible));
+        let pixels = wait_for_key(&mut engine, &key, 35).expect("video face crop produced");
+        // 160x60 of the 320x240 frame, fitted to 64: not the frame's 4:3.
+        assert_eq!((pixels.width, pixels.height), (64, 24));
+
+        // A timestamp that names no frame fails closed.
+        let stale = plain.at_video_frame(ThumbVideoFrame {
+            pts: frame.pts + 1,
+            ..frame
+        });
+        let stale_key = ThumbKey {
+            path: src_str.clone(),
+            edge: 64,
+            crop: Some(stale),
+        };
+        assert!(engine.request_crop(&src_str, 64, stale, ThumbPriority::Visible));
+        assert!(wait_for_key(&mut engine, &stale_key, 35).is_none());
+        assert!(engine.key_failed(&stale_key));
+        drop(engine);
+        assert_eq!(
+            cached_files(&ThumbnailEngine::cache_root(&ws).join(FACE_CROP_CACHE_DIR)),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]
@@ -1811,6 +2416,7 @@ mod tests {
         let key = ThumbKey {
             path: source.clone(),
             edge: 256,
+            crop: None,
         };
         engine.shared.queues.lock().unwrap().jobs.insert(
             key.clone(),
@@ -1841,6 +2447,7 @@ mod tests {
         let k = |n: u16| ThumbKey {
             path: format!("p{n}"),
             edge: n,
+            crop: None,
         };
         assert!(lru.insert(k(1), 1).is_empty());
         assert!(lru.insert(k(2), 2).is_empty());
@@ -1850,6 +2457,32 @@ mod tests {
         assert_eq!(evicted, vec![2], "k2 was least recently used");
         assert!(lru.contains(&k(1)) && lru.contains(&k(3)));
         assert_eq!(lru.len(), 2);
+    }
+
+    #[test]
+    fn wp089_texture_lru_drops_only_matching_keys() {
+        let mut lru: TextureLru<u32> = TextureLru::new(8);
+        let key = |name: &str, crop: bool| ThumbKey {
+            path: name.to_string(),
+            edge: 64,
+            crop: crop
+                .then(|| ThumbCrop::from_normalized([0.1, 0.1, 0.2, 0.2], 0.0))
+                .flatten(),
+        };
+        lru.insert(key("a", false), 1);
+        lru.insert(key("a", true), 2);
+        lru.insert(key("b", true), 3);
+        let mut removed = lru.remove_where(|key| key.crop.is_some());
+        removed.sort();
+        assert_eq!(removed, vec![2, 3]);
+        assert_eq!(lru.len(), 1);
+        assert!(lru.contains(&key("a", false)));
+        // The order list stayed consistent: inserting to capacity still evicts.
+        for index in 0..8 {
+            lru.insert(key(&format!("fill-{index}"), false), 10 + index);
+        }
+        assert_eq!(lru.len(), 8);
+        assert!(!lru.contains(&key("a", false)));
     }
 
     #[test]

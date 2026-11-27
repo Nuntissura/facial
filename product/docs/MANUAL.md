@@ -176,6 +176,7 @@ half and ignore the reference half.
 2. [The tabs at a glance](#the-tabs-at-a-glance)
 3. [Media tab](#media-tab)
 4. [Match tab](#match-tab)
+   - [Match unnamed face groups](#match-unnamed-face-groups)
 5. [Timeline tab](#timeline-tab)
 6. [Project tab](#project-tab)
 7. [Quality & IQ tab](#quality--iq-tab)
@@ -1185,7 +1186,9 @@ Use the three Match views as follows:
   Media collection viewport over persisted source paths; it does not perform a folder scan.
 - **Suggestions** holds uncertain model candidates for deliberate review. Suggestions do
   not appear as committed Viewer identities and never interrupt ordinary browsing.
-- **Unidentified** lists indexed media whose faces remain unassigned under strict matching.
+- **Unidentified** shows the faces that have no person yet as unnamed groups you can
+  name in one step, plus the remaining ungrouped media. See
+  **Match unnamed face groups**.
 
 The summary distinguishes the desired operator mode, transient holds such as Viewer
 playback, job lifecycle, partial results, and whether indexing has settled. **Pause
@@ -1228,6 +1231,11 @@ terminal receipt only after the operation settles:
 facial-cli match_intent --action open_people --offset 0
 facial-cli match_intent --action open_suggestions
 facial-cli match_intent --action open_unidentified
+facial-cli match_intent --action open_groups --offset 0
+facial-cli match_intent --action open_group --id GROUP_ID --offset 0
+facial-cli match_intent --action open_ungrouped
+facial-cli match_intent --action open_ungrouped --id NEXT_AFTER
+facial-cli match_intent --action group_request --id GROUP_ID --target-id PERSON_ID
 facial-cli match_intent --action open_settings --offset 0
 facial-cli match_intent --action refresh
 facial-cli match_intent --action create_person --name "Person name" --alias "Alias"
@@ -1250,14 +1258,331 @@ facial-cli ui_snapshot --out .facial/ui-snapshots/live-ui/match.png --include-se
 
 If another Match request is active, the new intent rejects with `match_operation_busy`;
 it never claims that a refresh or mutation was queued when it was not.
-`--offset` is accepted only by `open_people`, `open_person`, `open_person_faces`, and `open_settings` and is
-capped at 10,000,000; unpaged Suggestions, Unidentified, refresh, and mutation actions
+`--offset` is accepted only by `open_people`, `open_person`, `open_person_faces`,
+`open_settings`, `open_groups`, and `open_group` and is
+capped at 10,000,000; `open_ungrouped` pages by `--id NEXT_AFTER` instead; unpaged
+Suggestions, Unidentified, refresh, and mutation actions
 reject it rather than returning a misleading navigation receipt. Omitted `open_person`
 offsets always resolve to zero rather than inheriting the page of a previously opened
 Person. Omitted `open_settings` offsets use its own first page, never the ambient People
 offset. Terminal navigation receipts distinguish requested and applied offsets.
 `open_settings` pages roots, jobs, and failures in bounded 200-row slices with durable
 totals, including after restart.
+
+</topic>
+
+<topic id="match-unnamed-groups" summary="Unnamed face groups — automatic grouping of unknown faces, naming a whole group in size-bounded steps, undo, presets, regroup, calibration dry run, and recovery" wp="WP-089" ingestable="true">
+
+## Match unnamed face groups
+
+Match groups the faces of one unknown person on its own and lets you name the whole
+group once. A group is a suggestion made by the machine. It is never an identity until
+you name it, it never trains automatic recognition, and it can always be rebuilt.
+
+### What happens automatically
+
+- After an index job has stopped (completed, partial, failed, cancelled or paused) and
+  it analysed at least one file, Match groups the faces that have no person yet.
+  Nothing has to be started by hand.
+- A library that was indexed before this feature existed, and grouping that a restart
+  interrupted, continue when you open **Match → Unidentified**. Grouping that an earlier
+  session left unfinished also continues with **Resume all**, when you resume a job, and
+  after the next index job. Browsing Media, opening the Viewer, a video that ends in
+  Media, and read-only commands never start grouping.
+- Grouping runs in the background. It stops while Match is paused, while a video plays,
+  and in fullscreen, and continues afterwards from where it stopped. It gives way to
+  whatever you do in the app; a naming preview is never slowed down by it.
+- A group needs the same face in at least three different photos. Copies of one photo
+  count once, and so do the frames of one video track.
+- Two faces from the same photo are never put in one group.
+- A face from a video is grouped only after that video has been analysed to its end.
+- A face that fits two groups equally well joins neither. Those two groups are then
+  listed as **Similar groups**.
+- Small faces (shorter side under 112 pixels in the original), low-quality faces, faces
+  you ignored, and faces you already rejected for a person are not grouped and are not
+  listed anywhere in this view.
+- **Ungrouped media** lists the media with a face that could be grouped but was not: too
+  few photos of that face so far, or a face that fits more than one group. A face
+  appears there once grouping has looked at it. **Next media** and **Previous media**
+  page through the list.
+- A face you take out of a group in another way, for example by splitting its video
+  track, is looked at again by a grouping pass that starts on its own.
+- When you name most of a group and fewer than three different photos are left in it,
+  the next grouping pass dissolves the rest. Those faces then appear under **Ungrouped
+  media** and are grouped again if enough photos of that face exist.
+
+### Name a group
+
+1. Open **Match → Unidentified**. **Unnamed groups** lists the groups, largest first,
+   each with a face picture, its face count and its media count. Use **Previous groups**
+   and **Next groups** to reach every group. While grouping is running the list updates
+   by itself; **Refresh groups** reads it again at once.
+2. Choose **Open group**. The faces are shown weakest match first, so a face that does
+   not belong is most likely near the top. Every face is selected. Click a face to leave
+   it out; click it again to select it. Faces you left out stay left out until you leave
+   the group. Use **Previous faces** and **Next faces** for a large group. Right-click a
+   face to open its whole photo or video in **Media**: the folder opens in a Media tab
+   with that file selected and shown in the Viewer. If Media cannot show the file, it
+   says so. Return to **Match** to continue with the same group.
+3. Under **Who is this?** type a name. People whose confirmed faces are close to this
+   group are listed first; that is display order only, nothing is preselected and no
+   score is shown. Click the person, or choose **Create person ‘name’** when no person
+   with that name is listed. Nothing you typed or chose carries over to another group,
+   except when you open one of its **Similar groups**.
+4. Choose **Preview: name as …**. The preview shows the exact number of faces and media
+   and takes the place of the name field and the buttons; **Cancel preview** brings
+   them back. Nothing has changed yet. Changing the face selection discards the
+   preview.
+5. Choose **Confirm: name N faces as …**. Exactly the previewed faces are named, as
+   confirmed tags in **Unsorted**. Faces you left out, and faces that join the group
+   afterwards, are not named.
+6. Naming is applied in steps of a few dozen faces, because one stored operation is
+   limited in size. A progress line shows **Naming: X of N faces**. Every step is
+   checked against the store again before it is applied. **Stop** ends after the step
+   in progress; what was named stays named. You can leave the Match tab meanwhile.
+7. **Undo last action** reverses every step of the last naming, ignoring or not-a-face
+   action of this session, newest first. Point at the button to read which action that
+   is. The faces of an undone naming have no person again; the next grouping pass,
+   which starts on its own, groups them again, and the group may then look different.
+   After a restart, each step is still undoable on its own: open a photo that
+   was named in the Viewer, choose **Edit faces**, and use **Undo last correction**,
+   which reverses the newest operation that touched that photo; or send the `undo`
+   correction with the step's `operation_id`. **Clear all Match data**, an identity
+   import or its rollback, and a restore leave this button nothing to undo.
+
+One confirmation covers at most 1,024 faces. For a larger group the preview says so;
+preview again afterwards for the rest. **Ignore faces…** and **Not a face…** use the same
+select, preview and confirm steps.
+
+A face from a video is cut from the exact video frame it was found on. Its tile shows a
+film icon while that frame is read, and keeps it when FFmpeg is not available or the
+video file has changed since it was indexed; the face stays selectable.
+
+A video face stands for its whole video track. Naming it names every stored face of
+that track, also the ones this group does not show. The preview counts them and says
+how many are not shown in the group. A track keeps one stored face for every half
+second of video, so a long track holds hundreds of them and is named over several
+steps of the same confirmation; the face this group shows is named last. Clicking a
+video face leaves out, or takes back, all faces of its track on the page together.
+
+If a naming ends inside a track, because you chose **Stop**, a step failed, or the app
+was closed, that track is named only in part. The line under the tabs says how many
+tracks that is. The group still shows the track: preview and confirm again with the
+same person to finish it, or use **Undo last action** to take the part back. The track
+tools in the Viewer need a track that is named as a whole or not at all, so finish or
+undo it first. A track that is named in part can only be finished as the same person.
+
+A track is left out of a naming, and the preview says how many, when the video is
+still being tracked, when one of its faces has another person or is ignored, when one
+of its faces belongs to another group, when you rejected one of its faces for the
+chosen person, or when you left one of its faces out. Correct such a track in the
+Viewer, on the video itself. A single face you rejected for the chosen person is
+skipped and counted under **Faces skipped**. **Ignore faces…** and **Not a face…**
+change only the faces shown.
+
+Naming a group never deletes media, never changes another person, and never makes a
+face a trusted reference for automatic recognition.
+
+### Preset and regroup
+
+**Grouping preset** is **Strict** (default) or **Balanced**. Strict makes more, smaller
+groups with fewer wrong faces; Balanced makes fewer, larger groups that need more
+checking. The preset is a name only; there are no thresholds to type. A new preset takes
+effect only after **Regroup all…** and **Confirm regroup**, which removes every unnamed
+group and groups again from scratch. The old groups go when the regroup pass starts,
+not at the moment you confirm; while Match is paused they stay visible. People you
+named are not changed. **Rebuild match analysis** and **Clear all Match data** return
+the preset to Strict.
+
+### Model route
+
+Every step below is a receipt-backed intent that runs off the render frame. Receipts
+carry group IDs, counts, and the face IDs, media keys, fingerprints and revisions a
+correction needs. Face pictures and absolute source paths stay in the app.
+
+```powershell
+facial-cli match_status
+facial-cli match_intent --action open_groups --offset 0
+facial-cli match_intent --action open_group --id GROUP_ID --offset 0
+facial-cli match_intent --action open_ungrouped
+facial-cli match_intent --action open_ungrouped --id NEXT_AFTER
+facial-cli match_intent --action group_request --id GROUP_ID --target-id PERSON_ID
+facial-cli match_intent --action group_request --id GROUP_ID --name ignore_face
+facial-cli match_intent --action group_request --id GROUP_ID --name not_a_face
+```
+
+`open_groups` and `open_ungrouped` also start a first grouping pass on a library that
+was never grouped, and continue an interrupted one.
+
+`open_groups` and `open_group` page by `--offset`. An offset past the end reads the
+last page; `navigation.applied_offset` in the receipt says which page was read.
+`open_ungrouped` pages by continuation and takes no `--offset`: its receipt carries
+`rows_on_page`, `has_more` and `next_after`, and the next page is the same command with
+`next_after` as `--id`. These four routes refuse every field they do not use, so a
+field is never silently ignored.
+
+`open_group` returns one `rows` entry per face with `face_id`, `face_revision`,
+`media_key`, `media_fingerprint` and `track_id`, which is the video track of a video
+face and `null` for a photo. To inspect the media behind one face, the model
+equivalent of the right-click is
+`facial-cli match_intent --action open_media_faces --id MEDIA_KEY`.
+
+`match_status` reports `grouping`: `phase` (`idle`, `reset`, `prune`, `probe`, `seed`),
+`pending`, group and face counts, `progress.scanned_rows` beside
+`progress.rows_scanned_by_previous_pass`, the policy version and preset, and
+`index_probe`, and `model_ready`. Wait for `pending: false` before treating the group
+list as settled. While Facial is running it owns the store, and `match_status` cannot
+open it; the terminal receipt of `open_groups` then carries the same block as
+`result.grouping`, next to `result.pending` and `result.model_ready`. There it also
+has `worker`: `active` says whether the grouping worker runs now, and
+`last_failure_code` is set when the worker last stopped on an error.
+
+To name a group as a model:
+
+1. `open_groups` returns `rows` with `cluster_id`, `face_count` and `media_count`.
+2. `group_request --id GROUP_ID --target-id PERSON_ID` returns `result.request`: a
+   complete preview-only `assign_person` payload for the next step. A step holds the
+   first faces of the group that fit one stored operation: a few dozen, never more
+   than `batch_limit`, listed in FaceId order. A video face comes with the stored
+   faces of its track, also the ones `open_group` does not list. A long track continues
+   over several steps; the faces `open_group` lists come last, so the group keeps
+   listing the track until all of it is named. The result also carries
+   `selectable_faces`, `batch_faces`, `skipped_face_ids` and `requires_batch_preflight`.
+   Faces that cannot be taken are passed over and listed in `skipped_face_ids`: faces
+   that meanwhile have a person, faces rejected for the target person, and faces of
+   video tracks that are left out.
+3. Send `result.request` unchanged as a `match_batch_correction_preflight` command
+   (add `action_id`, `protocol_version`, `actor` and `"kind"`). Its terminal receipt is
+   the exact preview.
+4. Send the same fields as a `match_correction` command with `operation_id` set to the
+   preview's `preview_id`, the whole preview as `batch_preview`, and `confirmed: true`.
+5. Repeat from step 2 until `batch_faces` is `0` (`request` is then `null`: no face of
+   the group can be named this way any more) or the request reports that the group no
+   longer exists: its last face has been named.
+6. To undo, send `match_correction` with `"action": "undo"` and each applied receipt's
+   `operation_id`, newest first, as described under **Match corrections and Edit
+   faces**.
+
+`assign_person` accepts only faces without a person. It takes `target_person_id` and
+no `person_id`, and its apply needs `confirmed: true` also for one face. A face that
+already has a person, is ignored, or was rejected for the target person fails the
+preview of a request built by hand; nothing is replaced. A video face is accepted only
+when tracking of that video has finished and no face of its track has another person.
+Part of a track is accepted, so that a long track can be named over several steps. A
+request built by
+hand with more faces than fit one stored operation previews as within the row limit
+and is then refused at apply; `group_request` sizes every step so that this cannot
+happen.
+
+Regroup and the read-only calibration dry run are `match_maintenance` commands for the
+live GUI:
+
+```json
+{"action_id":"regroup-1","kind":"match_maintenance","action":"regroup_unnamed","preset":"strict","confirmed":true}
+{"action_id":"dry-run-1","kind":"match_maintenance","action":"grouping_dry_run","link_similarities":[0.5,0.55,0.6,0.65],"seed_limit":20000}
+```
+
+The receipt of `regroup_unnamed` carries `rows_to_remove`: the groups, grouped faces,
+similar-group links and deferred faces that the regroup pass removes before it groups
+again. Nothing is removed by the command itself.
+
+When no GUI is running, the dry run can be dispatched directly. The short form compares
+link similarity 0.50, 0.55, 0.60 and 0.65 over the first 20,000 eligible faces;
+`--threshold X` runs one value; the JSON form sets any list and a larger `seed_limit`:
+
+```powershell
+facial-cli match_grouping_dry_run
+facial-cli match_grouping_dry_run --threshold 0.6
+facial-cli command --json '{"action_id":"dry-run-1","kind":"match_grouping_dry_run","link_similarities":[0.5,0.55,0.6,0.65],"seed_limit":20000}'
+```
+
+The dry run writes nothing and starts no grouping. It groups the indexed library in
+memory at each listed link similarity and reports, per link similarity: groups, grouped
+faces, group-size and family histograms, the lowest similarity found inside any group,
+deferred and ambiguous faces, ineligible faces by reason, and the index probe. It
+contains no name, media key, FaceId or vector. `truncated_at_seed_limit: true` means the
+report covers only the first `seed_limit` eligible faces. It reads on the background
+database lane, so it gives way to everything else and can take a long time on a large
+library; an open group and its selection are not disturbed by it. Through the running
+app it does not block naming or corrections, and one dry run runs at a time; a second
+one is refused with `match_grouping_dry_run_already_running`. **Pause all**, switching
+the workspace, and closing the app stop it, and its receipt then fails with
+`grouping_dry_run_stopped`. A dry run started while Match is already paused runs to its
+end.
+
+The receipts of **Rebuild match analysis** and **Clear all Match data** carry
+`face_crop_cache` with `complete` and `removed_files`. `complete: false` means cached
+face pictures could not be removed; run the action again after closing whatever holds
+the files.
+
+### Checking the views without the live app
+
+`facial-cli ui-inspect --tab match` renders every Match fixture headlessly, including
+the unnamed-group views (`match_groups*`, `match_group_*`, `match_ungrouped*`), with
+synthetic identities only. It fails when a required text is missing or clipped, when
+no face is visible beside a naming preview, or when the last row of a full page cannot
+be scrolled into view. For `match_groups_large` and `match_group_large` it also writes
+`<preset>.frames.json` with the render time of 200 frames and fails above a p95 of
+16.7 ms, or when drawing starts any Match database request, index query, model load
+or worker.
+
+### When something looks wrong
+
+- **No groups appear.** Open **Match → Unidentified** once; that starts a first pass on
+  a library that was never grouped. The line under the heading says what grouping is
+  doing. **Grouping waits for an active recognition model** means nothing has been
+  indexed with a face model yet: index a folder first. **Grouping is paused with Match**
+  and **Grouping waits while Match is held** end when Match is resumed or the hold is
+  gone. **Grouping is running in the background** means it is still working. For a
+  model these are `model_ready: false`, `desired_mode` other than `running`, a non-empty
+  `holds` list, and `pending: true` with none of them.
+- **Grouping stopped after repeated errors (code).** The background worker gave up
+  after several failed attempts. It starts again with the next index job, with
+  **Resume all**, or when you open **Match → Unidentified** again. For a model this is
+  `worker.last_failure_code` in the `open_groups` receipt.
+- **The group list could not be read.** The message says why. Choose **Refresh groups**
+  to try again; it is not retried on its own.
+- **This group could not be read.** The group is still open, with the faces you left out
+  and the person you chose. Choose **Retry**.
+- **This group changed while it was open.** Grouping added or removed faces after the
+  group was shown, so the preview would have covered faces you had not seen. The group
+  is shown again; check it and preview once more.
+- **A person is spread over several groups.** That is expected with Strict. Open one
+  group and use **Similar groups**, or name each group as the same person; the chosen
+  person stays selected when you open a similar group.
+- **A group contains a wrong face.** Leave it out before confirming. If it was already
+  named, use **Undo last action**, or correct that one face under
+  **Match corrections and Edit faces**.
+- **Naming stopped part-way.** The line under the tabs says how many faces were named
+  and why it stopped. What was named stays named and can be undone. Preview again to
+  name the rest. **Match stayed busy with other work** means other Match work kept
+  getting in before the next step; **a step was dropped before it ran** means the step
+  never reached the store. Nothing of that step was applied in either case. **The last
+  step may or may not have been applied** means the database did not report the
+  outcome; **Undo last action** covers that step if it was written.
+- **A video is missing from a naming.** The preview says **Video tracks left out** and
+  why. Open the video in the Viewer and correct the track there.
+- **Video tracks are named only in part.** A naming ended inside a long track. Open the
+  group again, preview and confirm with the same person to finish it, or use **Undo
+  last action**. The track tools in the Viewer refuse the track until then.
+- **A video face keeps showing a film icon.** Its frame could not be read. FFmpeg must
+  be reachable through PATH or `FACIAL_FFMPEG`, and the video file must be the one that
+  was indexed. The face can still be selected, left out, and named; right-click it to
+  open the video in Media.
+- **`index_probe.state` is `index_omission_suspected`.** The vector index left out a
+  neighbour that an exact check found. Groups stay correct, because every join is
+  decided by an exact comparison, but some faces that belong together may be missing
+  from a group. Match never rebuilds the index on its own. Report the status values;
+  **Rebuild match analysis** recreates the index together with all derived analysis.
+- **`index_probe.state` is `insufficient_sample`.** The probe found too few faces, or
+  no pair of similar faces, to check anything. It says nothing about the index.
+- **`index_probe.state` is `index_plan_unverified`.** The neighbour query did not use
+  the vector index. Grouping still gives correct results but may be slow.
+- **Rebuild match analysis says its token is stale.** Grouping changed its tables after
+  the preview. Choose **Pause all** first, then preview and apply.
+- **After Rebuild match analysis or Clear all Match data.** All unnamed groups and
+  cached face pictures are removed and are recreated after the next index job. Named
+  people and confirmed tags are kept by Rebuild. The grouping preset is Strict again.
 
 </topic>
 

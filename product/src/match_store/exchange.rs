@@ -2987,6 +2987,7 @@ fn export_preview(bundle: &IdentityBundleV1) -> Result<IdentityBundleExportPrevi
             "people_projections".to_string(),
             "jobs_and_runtime_execution".to_string(),
             "calibration_evidence_artifacts".to_string(),
+            "unnamed_face_groups".to_string(),
         ],
         limits: IdentityBundleLimits::default(),
     })
@@ -5987,6 +5988,7 @@ fn validate_live_assignment_owner(
                 "same" => Some("same"),
                 "batch_same" => Some("batch_same"),
                 "batch_change_person" => Some("batch_change_person"),
+                "batch_assign_person" => Some(GROUP_ASSIGNMENT_PROVENANCE),
                 "manual_face_and_assign" => Some("manual_face"),
                 "split_to_person" => Some("split_to_person"),
                 _ => None,
@@ -6848,6 +6850,12 @@ fn validate_other_closed_correction_effect(
                 | CorrectionTable::TrustedMember
                 | CorrectionTable::TrustedSearch
         ),
+        // WP-089: creates Assignments for unassigned Faces and retires their
+        // Suggestions. It can never touch a constraint or trusted evidence.
+        "batch_assign_person" => matches!(
+            table,
+            CorrectionTable::Assignment | CorrectionTable::Suggestion
+        ),
         "move_to_look" | "same_person_new_look" | "split_to_person" => matches!(
             table,
             CorrectionTable::Assignment
@@ -7052,10 +7060,17 @@ fn validate_other_closed_correction_effect(
                 let confirmation_provenance = match kind {
                     "change_person" => Some("change_person"),
                     "batch_change_person" => Some("batch_change_person"),
+                    "batch_assign_person" => Some(GROUP_ASSIGNMENT_PROVENANCE),
                     "split_to_person" => Some("split_to_person"),
                     "manual_face_and_assign" => Some("manual_face"),
                     _ => None,
                 };
+                if kind == "batch_assign_person" && before.is_some() {
+                    return Err(format!(
+                        "operation {} batch Assign person replaces an existing Assignment",
+                        operation.operation_id
+                    ));
+                }
                 let merge_derived_invalidation = kind == "merge_people"
                     && after.is_none()
                     && before
@@ -7078,8 +7093,10 @@ fn validate_other_closed_correction_effect(
                             operation.operation_id
                         ));
                     }
-                    if matches!(kind, "change_person" | "batch_change_person")
-                        && (after.look_id.is_some() || after.placement != "unsorted")
+                    if matches!(
+                        kind,
+                        "change_person" | "batch_change_person" | "batch_assign_person"
+                    ) && (after.look_id.is_some() || after.placement != "unsorted")
                     {
                         return Err(format!(
                             "operation {} correction kind {kind} must place the resulting Assignment in Unsorted",
@@ -7104,6 +7121,7 @@ fn validate_other_closed_correction_effect(
                     kind,
                     "change_person"
                         | "batch_change_person"
+                        | "batch_assign_person"
                         | "move_to_look"
                         | "same_person_new_look"
                         | "manual_face_and_assign"
@@ -7555,6 +7573,7 @@ fn validate_other_closed_correction_effect(
         kind,
         "change_person"
             | "batch_change_person"
+            | "batch_assign_person"
             | "move_to_look"
             | "same_person_new_look"
             | "remove_assignment"
@@ -8906,6 +8925,7 @@ fn is_closed_correction_kind(kind: &str) -> bool {
             | "batch_not_sure"
             | "batch_this_is_not"
             | "batch_change_person"
+            | "batch_assign_person"
             | "batch_remove_assignments"
             | "batch_ignore_face"
             | "batch_not_a_face"

@@ -1,4 +1,5 @@
-//! Exact frame extraction, called only inside the supervised Match worker.
+//! Exact frame extraction. Called inside the supervised Match worker, or with
+//! an explicit wall-clock bound (`decode_exact_sample_within`) from outside it.
 //! FFmpeg inherits that worker's Job; the supervisor bounds the complete call.
 use crate::match_video::VideoTime;
 use serde::{Deserialize, Serialize};
@@ -267,7 +268,7 @@ pub(crate) fn decode_sample(
     requested_ms: u64,
     stream_index: u32,
 ) -> Result<Option<DecodedVideoSample>, String> {
-    decode_impl(path, requested_ms, stream_index, None)
+    decode_impl(path, requested_ms, stream_index, None, None)
 }
 
 pub(crate) fn decode_exact_sample(
@@ -276,7 +277,25 @@ pub(crate) fn decode_exact_sample(
     stream_index: u32,
 ) -> Result<Option<DecodedVideoSample>, String> {
     time.validate()?;
-    decode_impl(path, time.milliseconds()?, stream_index, Some(time))
+    decode_impl(path, time.milliseconds()?, stream_index, Some(time), None)
+}
+
+/// [`decode_exact_sample`] for a caller outside the supervised Match worker:
+/// the decoder is terminated when `wait` passes (WP-089 face crops).
+pub(crate) fn decode_exact_sample_within(
+    path: &Path,
+    time: VideoTime,
+    stream_index: u32,
+    wait: std::time::Duration,
+) -> Result<Option<DecodedVideoSample>, String> {
+    time.validate()?;
+    decode_impl(
+        path,
+        time.milliseconds()?,
+        stream_index,
+        Some(time),
+        Some(wait),
+    )
 }
 
 fn decode_impl(
@@ -284,6 +303,7 @@ fn decode_impl(
     requested_ms: u64,
     stream_index: u32,
     exact: Option<VideoTime>,
+    wait: Option<std::time::Duration>,
 ) -> Result<Option<DecodedVideoSample>, String> {
     if requested_ms > 7 * 24 * 60 * 60 * 1000
         || (stream_index > 1024 && stream_index != FIRST_VIDEO_STREAM)
@@ -364,7 +384,7 @@ fn decode_impl(
         .map(OsString::from),
     );
     let (success, encoded, log) =
-        crate::match_decoder_process::run(&executable, &args, IMAGE_LIMIT, LOG_LIMIT)?;
+        crate::match_decoder_process::run_within(&executable, &args, IMAGE_LIMIT, LOG_LIMIT, wait)?;
     if !success {
         return Err("video decoder failed or exceeded memory bound".into());
     }

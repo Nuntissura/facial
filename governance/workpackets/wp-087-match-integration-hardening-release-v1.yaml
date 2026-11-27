@@ -4,7 +4,7 @@ title: Match integration hardening, diagnostics, manual, and release
 status: in_progress
 owner: model
 created_at: "2026-08-22"
-updated_at: "2026-10-09"
+updated_at: "2026-11-26"
 refinement: governance/refinements/wp-087-match-integration-hardening-release-v1.md
 dependencies:
   - WP-080
@@ -181,6 +181,7 @@ risks:
   - scenario: "A privacy layer silently alters ui_snapshot pixels, so a redacted image is incorrectly accepted as exact live-framebuffer proof."
     mitigation: "Make refusal the default sensitive-frame behavior and permit exact capture only through explicit --include-sensitive-match with structured privacy marking; never label a modified framebuffer exact."
 notes:
+  - "2026-11-26 sequencing coordination (operator decision D-089-2, recorded in governance/workpackets/wp-089-match-unnamed-face-groups-v1.yaml): WP-089 unnamed face grouping is implemented before this packet's final release proof and WP-boundary full suite, which therefore run on source that includes WP-089. No dependency, gate, budget, acceptance criterion, or status of this packet changes."
   - "2026-10-09: Canonical selected-source bridge and transactional schema22 source index implemented in source; raw-path/workspace cache, deferred request, canonical correction and original receipt ownership remediation pending focused and packaged proof. WP-087 remains in_progress; full suite deferred to WP boundary."
   - "2026-10-09: Ordinary-selection source remediation separates committed metadata from explicit source geometry; same-GUI lifetime admissions and presentation facts are observable through action-correlated ModelAction snapshots. Request generation/navigation/kind reject stale results before loading or presentation changes. Focused and packaged proof pending; status remains in_progress and full suite remains deferred to WP boundary."
   - "2026-10-09: Media multi-label predecessor resolved_pass independently accepted on packaged0.1.11. All57,702 frames and473 windows/lane reconciled; pooled baseline p95 1567us versus candidate1070us; unchanged relative/absolute/rolling gates pass, all four Match admissions zero, all four exact PNGs inspected. Proof: governance/validation/wp-087-match-benchmark-v1.yaml; independent review SHA256d52870ef1937748fcecbf2f5d72bad6926fd299c2f82b271d232465c59a445ab. Baseline p95 drift1025->1945us and sampled focus remain explicit limits. Normal Media selection, other Match workloads and release gates remain open; full suite deferred to WP boundary."

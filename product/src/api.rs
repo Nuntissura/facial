@@ -53,6 +53,9 @@ pub enum MatchCorrectionAction {
     IgnoreFace,
     NotAFace,
     DeleteFaceAnalysis,
+    /// WP-089: assign unassigned Faces to `target_person_id`. Always a
+    /// previewed batch, even for one Face; `person_id` is not accepted.
+    AssignPerson,
     ManualFace,
     MoveToLook,
     SamePersonNewLook,
@@ -193,6 +196,12 @@ pub enum MatchMaintenanceAction {
     ClearAllMatchDataPreview,
     ClearAllMatchData,
     RestoreRecoveryBundle,
+    /// WP-089: delete every regenerable unnamed-group row and regroup from
+    /// scratch, optionally under another named preset. Never touches
+    /// operator-owned identity truth.
+    RegroupUnnamed,
+    /// WP-089: read-only calibration report; writes nothing.
+    GroupingDryRun,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -382,6 +391,16 @@ pub struct MatchMaintenanceRequest {
     /// an exact state-bound confirmation.
     #[serde(default)]
     pub conflict_policy: Option<String>,
+    /// Named unnamed-grouping preset (`strict` | `balanced`), accepted only
+    /// by `regroup_unnamed`. Raw thresholds are never operator input.
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Link similarities for `grouping_dry_run` only (1..=6 values in 0..=1).
+    #[serde(default)]
+    pub link_similarities: Vec<f32>,
+    /// Seed bound for `grouping_dry_run` only (default 20,000).
+    #[serde(default)]
+    pub seed_limit: Option<u64>,
     #[serde(default)]
     pub confirmed: bool,
 }
@@ -801,7 +820,8 @@ pub enum CommandKind {
         /// open_media_faces | open_person_faces | person_edit_preflight | refresh |
         /// create_person | update_person | set_person_preferences |
         /// open_person | configure_root | remove_root | start | pause |
-        /// resume | cancel | retry | pause_all | resume_all
+        /// resume | cancel | retry | pause_all | resume_all |
+        /// open_groups | open_group | open_ungrouped | group_request
         action: String,
         #[serde(default)]
         id: Option<String>,
@@ -850,6 +870,14 @@ pub enum CommandKind {
     MatchClusterReview(MatchClusterReviewRequest),
     MatchMediaContextGet(MatchMediaContextGetRequest),
     MatchMediaContextReplace(MatchMediaContextReplaceRequest),
+    /// WP-089: read-only calibration dry run of unnamed grouping. Direct
+    /// (non-GUI) route; while a GUI owns the store, use the
+    /// `match_maintenance` action `grouping_dry_run` instead.
+    MatchGroupingDryRun {
+        link_similarities: Vec<f32>,
+        #[serde(default)]
+        seed_limit: Option<u64>,
+    },
 }
 
 impl CommandKind {
@@ -936,6 +964,7 @@ impl CommandKind {
             CommandKind::MatchMaintenance(..) => "match_maintenance",
             CommandKind::MatchVideo(..) => "match_video",
             CommandKind::MatchClusterReview(..) => "match_cluster_review",
+            CommandKind::MatchGroupingDryRun { .. } => "match_grouping_dry_run",
             CommandKind::MatchMediaContextGet(..) => "match_media_context_get",
             CommandKind::MatchMediaContextReplace(..) => "match_media_context_replace",
         }
@@ -1527,6 +1556,24 @@ pub fn dispatch(service: &mut FacialService, paths: &ApiPaths, cmd: &Command) ->
             }
         }
         CommandKind::MatchClusterReview(request) => match service.match_cluster_review(request) {
+            Ok(result) => make_receipt(cmd, ActionStatus::Ok, started_at, result, None, None),
+            Err(error) => make_receipt(
+                cmd,
+                ActionStatus::Error,
+                started_at,
+                Value::Null,
+                Some(error),
+                None,
+            ),
+        },
+        CommandKind::MatchGroupingDryRun {
+            link_similarities,
+            seed_limit,
+        } => match seed_limit
+            .map_or(Ok(20_000), usize::try_from)
+            .map_err(|_| "seed_limit exceeds this platform".to_string())
+            .and_then(|limit| service.match_grouping_dry_run(link_similarities, limit))
+        {
             Ok(result) => make_receipt(cmd, ActionStatus::Ok, started_at, result, None, None),
             Err(error) => make_receipt(
                 cmd,
@@ -2986,17 +3033,26 @@ fn dispatch_ui_intent_started(paths: &ApiPaths, cmd: &Command, started_at: Strin
         id,
         target_id,
         name,
+        aliases,
         path,
+        exclusions,
         expected_revision,
+        cover_media_key,
+        hidden,
+        favorite,
         offset,
-        ..
     } = &cmd.command
     {
-        const ACTIONS: [&str; 21] = [
+        const ACTIONS: [&str; 25] = [
             "diagnostics",
             "open_people",
             "open_suggestions",
             "open_unidentified",
+            // WP-089 unnamed-group routes.
+            "open_groups",
+            "open_group",
+            "open_ungrouped",
+            "group_request",
             "open_settings",
             "open_media_faces",
             "open_person_faces",
@@ -3015,8 +3071,35 @@ fn dispatch_ui_intent_started(paths: &ApiPaths, cmd: &Command, started_at: Strin
             "retry",
             "pause_all",
         ];
+        // `group_request` names a group (`--target-id PERSON`) or builds an
+        // Ignore / Not-a-face request (`--name ignore_face|not_a_face`).
+        let group_request_invalid = action == "group_request"
+            && (id.is_none()
+                || target_id.is_some() == name.is_some()
+                || name
+                    .as_deref()
+                    .is_some_and(|verb| !matches!(verb, "ignore_face" | "not_a_face")));
+        // The unnamed-group routes reject every field they do not use, so
+        // a caller is never left believing that an ignored field took
+        // effect. `open_ungrouped` pages by continuation (`id`), not offset.
+        let group_route_invalid = matches!(
+            action.as_str(),
+            "open_groups" | "open_group" | "open_ungrouped" | "group_request"
+        ) && (path.is_some()
+            || expected_revision.is_some()
+            || !aliases.is_empty()
+            || !exclusions.is_empty()
+            || cover_media_key.is_some()
+            || hidden.is_some()
+            || favorite.is_some()
+            || (action == "open_groups" && (id.is_some() || name.is_some()))
+            || (matches!(action.as_str(), "open_group" | "open_ungrouped") && name.is_some()));
         let invalid = !ACTIONS.contains(&action.as_str()) && action != "resume_all"
-            || (target_id.is_some() && action != "person_edit_preflight")
+            || group_request_invalid
+            || group_route_invalid
+            || (action == "open_group" && id.is_none())
+            || (target_id.is_some()
+                && !matches!(action.as_str(), "person_edit_preflight" | "group_request"))
             || (action == "person_edit_preflight"
                 && target_id
                     .as_ref()
@@ -3025,7 +3108,12 @@ fn dispatch_ui_intent_started(paths: &ApiPaths, cmd: &Command, started_at: Strin
             || (offset.is_some()
                 && !matches!(
                     action.as_str(),
-                    "open_people" | "open_settings" | "open_person" | "open_person_faces"
+                    "open_people"
+                        | "open_settings"
+                        | "open_person"
+                        | "open_person_faces"
+                        | "open_groups"
+                        | "open_group"
                 ))
             || (action == "create_person" && name.is_none())
             || (action == "update_person"
@@ -3245,6 +3333,38 @@ fn validate_match_maintenance(request: &MatchMaintenanceRequest) -> Result<(), S
     {
         return Err("match_maintenance conflict_policy must be reject or replace".to_string());
     }
+    if request.preset.is_some() && request.action != Action::RegroupUnnamed {
+        return Err("preset is accepted only by regroup_unnamed".to_string());
+    }
+    if request
+        .preset
+        .as_deref()
+        .is_some_and(|preset| !matches!(preset, "strict" | "balanced"))
+    {
+        return Err("regroup_unnamed preset must be strict or balanced".to_string());
+    }
+    let dry_run = request.action == Action::GroupingDryRun;
+    if !dry_run && (!request.link_similarities.is_empty() || request.seed_limit.is_some()) {
+        return Err(
+            "link_similarities and seed_limit are accepted only by grouping_dry_run".to_string(),
+        );
+    }
+    if dry_run
+        && (request.link_similarities.is_empty()
+            || request.link_similarities.len() > 6
+            || request
+                .link_similarities
+                .iter()
+                .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+            || request
+                .seed_limit
+                .is_some_and(|limit| !(1..=1_000_000).contains(&limit)))
+    {
+        return Err(
+            "grouping_dry_run requires 1..6 link_similarities in 0..1 and seed_limit 1..1000000"
+                .to_string(),
+        );
+    }
 
     let needs_path = matches!(
         request.action,
@@ -3293,6 +3413,7 @@ fn validate_match_maintenance(request: &MatchMaintenanceRequest) -> Result<(), S
             | Action::RebuildMatchAnalysis
             | Action::ClearAllMatchData
             | Action::RestoreRecoveryBundle
+            | Action::RegroupUnnamed
     );
     if mutating && !request.confirmed {
         return Err(
@@ -3396,6 +3517,7 @@ fn match_batch_action(
         Action::IgnoreFace => Batch::IgnoreFace,
         Action::NotAFace => Batch::NotAFace,
         Action::DeleteFaceAnalysis => Batch::DeleteFaceAnalysis,
+        Action::AssignPerson => Batch::AssignPerson,
         _ => return None,
     })
 }
@@ -3424,9 +3546,11 @@ fn match_correction_person_policy(action: MatchCorrectionAction) -> MatchCorrect
         | Action::SplitPerson
         | Action::RemovePerson => Policy::Required,
         Action::ManualFace => Policy::Optional,
-        Action::IgnoreFace | Action::NotAFace | Action::DeleteFaceAnalysis | Action::Undo => {
-            Policy::Forbidden
-        }
+        Action::IgnoreFace
+        | Action::NotAFace
+        | Action::DeleteFaceAnalysis
+        | Action::AssignPerson
+        | Action::Undo => Policy::Forbidden,
     }
 }
 
@@ -3548,6 +3672,7 @@ fn validate_match_correction_inner(
             | Action::IgnoreFace
             | Action::NotAFace
             | Action::DeleteFaceAnalysis
+            | Action::AssignPerson
             | Action::MoveToLook
             | Action::SamePersonNewLook
             | Action::SplitPerson
@@ -3570,7 +3695,7 @@ fn validate_match_correction_inner(
 
     let requires_target = matches!(
         request.action,
-        Action::ChangePerson | Action::MergePeople | Action::SplitPerson
+        Action::ChangePerson | Action::AssignPerson | Action::MergePeople | Action::SplitPerson
     );
     if requires_target != request.target_person_id.is_some() {
         return Err(if requires_target {
@@ -3614,7 +3739,15 @@ fn validate_match_correction_inner(
             );
         }
     } else if requires_faces {
-        if request.face_ids.len() == 1 {
+        if request.action == Action::AssignPerson {
+            // Always a batch: every Face carries its own exact media fence.
+            let media_face_ids = request.face_media.keys().cloned().collect::<Vec<_>>();
+            if has_media_scope || media_face_ids != request.face_ids {
+                return Err(
+                    "assign_person face_media must exactly cover canonical face_ids".to_string(),
+                );
+            }
+        } else if request.face_ids.len() == 1 {
             let media_face_ids = request.face_media.keys().cloned().collect::<Vec<_>>();
             let compact = has_media_scope && request.face_media.is_empty();
             let mapped = !has_media_scope && media_face_ids == request.face_ids;
@@ -3680,7 +3813,9 @@ fn validate_match_correction_inner(
         );
     }
 
-    let batch_apply = request.face_ids.len() >= 2 && match_batch_action(request.action).is_some();
+    let always_batch = request.action == Action::AssignPerson;
+    let batch_apply = (request.face_ids.len() >= 2 || always_batch)
+        && match_batch_action(request.action).is_some();
     let requires_operation = !batch_preflight
         && (batch_apply
             || matches!(
@@ -3710,7 +3845,12 @@ fn validate_match_correction_inner(
             | Action::SplitPerson
             | Action::RemovePerson
     );
-    if !batch_preflight && (destructive || request.face_ids.len() > 1) && !request.confirmed {
+    // `assign_person` is always a batch, also for one face, so it needs the
+    // same explicit confirmation after its preview.
+    if !batch_preflight
+        && (destructive || request.face_ids.len() > 1 || always_batch)
+        && !request.confirmed
+    {
         return Err(
             "destructive or batch match_correction requires confirmed=true after preview"
                 .to_string(),
@@ -3750,9 +3890,11 @@ fn validate_match_correction_inner(
     }
 
     if batch_preflight {
-        if request.face_ids.len() < 2 || match_batch_action(request.action).is_none() {
+        if (request.face_ids.len() < 2 && !always_batch)
+            || match_batch_action(request.action).is_none()
+        {
             return Err(
-                "match_batch_correction_preflight requires a supported action and at least two FaceIds"
+                "match_batch_correction_preflight requires a supported action and at least two FaceIds (assign_person accepts one)"
                     .to_string(),
             );
         }
@@ -4988,6 +5130,9 @@ mod tests {
             expected_digest: None,
             confirmation_token: Some("preview-token".to_string()),
             conflict_policy: None,
+            preset: None,
+            link_similarities: Vec::new(),
+            seed_limit: None,
             confirmed: true,
         }));
         let accepted = dispatch(&mut service, &paths, &command);
@@ -5626,6 +5771,269 @@ mod tests {
             ActionStatus::Rejected
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wp089_group_intents_validate_their_fields() {
+        let root = test_root("match-group-intents");
+        let mut service = FacialService::new(test_config(&root));
+        let paths = ApiPaths::from_config(service.config());
+        paths.ensure_dirs().unwrap();
+        let intent = |action: &str,
+                      id: Option<&str>,
+                      target_id: Option<&str>,
+                      name: Option<&str>,
+                      offset: Option<u64>| {
+            command(CommandKind::MatchIntent {
+                action: action.to_string(),
+                id: id.map(str::to_string),
+                target_id: target_id.map(str::to_string),
+                name: name.map(str::to_string),
+                aliases: Vec::new(),
+                path: None,
+                exclusions: Vec::new(),
+                expected_revision: None,
+                cover_media_key: None,
+                hidden: None,
+                favorite: None,
+                offset,
+            })
+        };
+        let mut status = |command: Command| dispatch(&mut service, &paths, &command).status;
+
+        // Paged views accept an offset; a group view needs the group.
+        assert_eq!(
+            status(intent("open_groups", None, None, None, Some(64))),
+            ActionStatus::Accepted
+        );
+        // Ungrouped media page by continuation: the `next_after` of the page
+        // before is passed as `id`. An offset is not accepted.
+        for accepted in [
+            intent("open_ungrouped", None, None, None, None),
+            intent(
+                "open_ungrouped",
+                Some("fixture/loose-1.jpg"),
+                None,
+                None,
+                None,
+            ),
+        ] {
+            assert_eq!(status(accepted), ActionStatus::Accepted);
+        }
+        // A field a group route does not use is refused, not ignored.
+        for rejected in [
+            intent("open_ungrouped", None, None, None, Some(256)),
+            intent("open_ungrouped", None, None, Some("ignore_face"), None),
+            intent("open_groups", Some("ugroup-1"), None, None, None),
+            intent("open_groups", None, None, Some("strict"), None),
+            intent("open_groups", None, Some("person-1"), None, None),
+            intent("open_group", Some("ugroup-1"), None, Some("x"), None),
+        ] {
+            assert_eq!(status(rejected), ActionStatus::Rejected);
+        }
+        let mut with_path = intent("open_groups", None, None, None, None);
+        if let CommandKind::MatchIntent { path, .. } = &mut with_path.command {
+            *path = Some("somewhere".to_string());
+        }
+        assert_eq!(status(with_path), ActionStatus::Rejected);
+        let mut with_exclusions = intent(
+            "group_request",
+            Some("ugroup-1"),
+            Some("person-1"),
+            None,
+            None,
+        );
+        if let CommandKind::MatchIntent { exclusions, .. } = &mut with_exclusions.command {
+            exclusions.push("face-1".to_string());
+        }
+        assert_eq!(status(with_exclusions), ActionStatus::Rejected);
+        assert_eq!(
+            status(intent(
+                "open_group",
+                Some("ugroup-1"),
+                None,
+                None,
+                Some(256)
+            )),
+            ActionStatus::Accepted
+        );
+        assert_eq!(
+            status(intent("open_group", None, None, None, None)),
+            ActionStatus::Rejected
+        );
+
+        // A step request names the group and exactly one of a target Person
+        // or one of the two closed dispositions, and takes no offset.
+        assert_eq!(
+            status(intent(
+                "group_request",
+                Some("ugroup-1"),
+                Some("person-1"),
+                None,
+                None
+            )),
+            ActionStatus::Accepted
+        );
+        for name in ["ignore_face", "not_a_face"] {
+            assert_eq!(
+                status(intent(
+                    "group_request",
+                    Some("ugroup-1"),
+                    None,
+                    Some(name),
+                    None
+                )),
+                ActionStatus::Accepted
+            );
+        }
+        for rejected in [
+            intent("group_request", None, Some("person-1"), None, None),
+            intent("group_request", Some("ugroup-1"), None, None, None),
+            intent(
+                "group_request",
+                Some("ugroup-1"),
+                Some("person-1"),
+                Some("ignore_face"),
+                None,
+            ),
+            intent(
+                "group_request",
+                Some("ugroup-1"),
+                None,
+                Some("delete_face"),
+                None,
+            ),
+            intent(
+                "group_request",
+                Some("ugroup-1"),
+                Some("person-1"),
+                None,
+                Some(64),
+            ),
+        ] {
+            assert_eq!(status(rejected), ActionStatus::Rejected);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wp089_assign_person_is_a_closed_always_batch_action() {
+        use MatchCorrectionAction as Action;
+        assert_eq!(
+            serde_json::to_value(Action::AssignPerson).unwrap(),
+            "assign_person"
+        );
+        assert_eq!(
+            match_correction_person_policy(Action::AssignPerson),
+            MatchCorrectionPersonPolicy::Forbidden
+        );
+        let assign = |face_ids: &[&str]| {
+            let mut request = same_correction(face_ids, false);
+            request.action = Action::AssignPerson;
+            request.person_id = None;
+            request.target_person_id = Some("person-2".to_string());
+            request.media_key = None;
+            request.media_fingerprint = None;
+            request.face_media = face_ids
+                .iter()
+                .map(|face_id| {
+                    (
+                        (*face_id).to_string(),
+                        MatchFaceMediaFence {
+                            media_key: format!("media-{face_id}"),
+                            media_fingerprint: format!("fingerprint-{face_id}"),
+                        },
+                    )
+                })
+                .collect();
+            request.expected_revisions = correction_revisions(face_ids, &["person-2"]);
+            request
+        };
+        // A preview-only request is accepted for two faces and for one: one
+        // face is still a previewed batch for this action.
+        for faces in [&["face-1", "face-2"][..], &["face-1"][..]] {
+            assert_eq!(
+                validate_match_correction_inner(&assign(faces), true),
+                Ok(())
+            );
+        }
+        // A target is required and a source Person is refused.
+        let mut no_target = assign(&["face-1"]);
+        no_target.target_person_id = None;
+        no_target.expected_revisions.person_revisions.clear();
+        assert!(validate_match_correction_inner(&no_target, true).is_err());
+        let mut stray_person = assign(&["face-1"]);
+        stray_person.person_id = Some("person-1".to_string());
+        assert!(validate_match_correction_inner(&stray_person, true).is_err());
+        // Every face carries its own media fence, also when there is one face.
+        let mut compact_scope = assign(&["face-1"]);
+        compact_scope.face_media.clear();
+        compact_scope.media_key = Some("media-1".to_string());
+        compact_scope.media_fingerprint = Some("fingerprint-1".to_string());
+        assert!(validate_match_correction_inner(&compact_scope, true).is_err());
+        // Apply is never accepted without the exact preview, for one face too.
+        let mut unpreviewed = assign(&["face-1"]);
+        unpreviewed.confirmed = true;
+        assert!(validate_match_correction(&unpreviewed).is_err());
+        unpreviewed.operation_id = Some("operation-1".to_string());
+        assert!(validate_match_correction(&unpreviewed).is_err());
+    }
+
+    #[test]
+    fn wp089_regroup_and_dry_run_maintenance_requests_are_validated() {
+        use MatchMaintenanceAction as Action;
+        let request = |action: Action| MatchMaintenanceRequest {
+            action,
+            path: None,
+            media_key: None,
+            relocations: BTreeMap::new(),
+            expected_digest: None,
+            confirmation_token: None,
+            conflict_policy: None,
+            preset: None,
+            link_similarities: Vec::new(),
+            seed_limit: None,
+            confirmed: false,
+        };
+
+        // Regroup deletes every unnamed group, so it needs the confirmation.
+        let mut regroup = request(Action::RegroupUnnamed);
+        assert!(validate_match_maintenance(&regroup).is_err());
+        regroup.confirmed = true;
+        assert_eq!(validate_match_maintenance(&regroup), Ok(()));
+        for preset in ["strict", "balanced"] {
+            regroup.preset = Some(preset.to_string());
+            assert_eq!(validate_match_maintenance(&regroup), Ok(()));
+        }
+        // A preset is a name; a threshold is not accepted in its place.
+        regroup.preset = Some("0.55".to_string());
+        assert!(validate_match_maintenance(&regroup).is_err());
+        regroup.preset = None;
+        regroup.link_similarities = vec![0.5];
+        assert!(validate_match_maintenance(&regroup).is_err());
+
+        // The dry run is read-only: bounded inputs and no confirmation.
+        let mut dry_run = request(Action::GroupingDryRun);
+        assert!(validate_match_maintenance(&dry_run).is_err());
+        dry_run.link_similarities = vec![0.5, 0.6];
+        assert_eq!(validate_match_maintenance(&dry_run), Ok(()));
+        dry_run.seed_limit = Some(20_000);
+        assert_eq!(validate_match_maintenance(&dry_run), Ok(()));
+        for seed_limit in [0, 1_000_001] {
+            dry_run.seed_limit = Some(seed_limit);
+            assert!(validate_match_maintenance(&dry_run).is_err());
+        }
+        dry_run.seed_limit = None;
+        for link_similarities in [vec![1.5], vec![-0.1], vec![f32::NAN], vec![0.5; 7]] {
+            dry_run.link_similarities = link_similarities;
+            assert!(validate_match_maintenance(&dry_run).is_err());
+        }
+        dry_run.link_similarities = vec![0.5];
+        dry_run.preset = Some("strict".to_string());
+        assert!(validate_match_maintenance(&dry_run).is_err());
+        dry_run.preset = None;
+        dry_run.confirmed = true;
+        assert!(validate_match_maintenance(&dry_run).is_err());
     }
 
     #[test]
@@ -6756,6 +7164,9 @@ mod tests {
             expected_digest: None,
             confirmation_token: None,
             conflict_policy: None,
+            preset: None,
+            link_similarities: Vec::new(),
+            seed_limit: None,
             confirmed: false,
         };
 

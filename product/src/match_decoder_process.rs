@@ -1,4 +1,5 @@
-//! Hidden decoder subprocess; callers must run inside the supervised Match worker.
+//! Hidden decoder subprocess; callers must run inside the supervised Match worker
+//! or bound the call themselves with `run_within`.
 use std::{ffi::OsString, io::Read, path::Path};
 
 // The coordinator admits 512 MiB; reserve 64 MiB outside FFmpeg for bounded
@@ -66,14 +67,31 @@ fn quote_argument(argument: &[u16]) -> Result<Vec<u16>, String> {
     Ok(output)
 }
 
+/// Unbounded run, kept for the decoder tests. Product code is inside the
+/// supervised Match worker or passes its own bound to `run_within`.
+#[cfg(test)]
 pub(crate) fn run(
     executable: &Path,
     args: &[OsString],
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    run_within(executable, args, stdout_limit, stderr_limit, None)
+}
+
+/// Run the decoder. `wait` is a wall-clock bound for a caller that is not
+/// inside the supervised Match worker and therefore has nothing else to
+/// bound the decoder (WP-089 face crops). When the bound passes, the whole
+/// decoder job is terminated and an error is returned.
+pub(crate) fn run_within(
+    executable: &Path,
+    args: &[OsString],
+    stdout_limit: usize,
+    stderr_limit: usize,
+    wait: Option<std::time::Duration>,
+) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
     validate_limits(stdout_limit, stderr_limit)?;
-    platform::run(executable, args, stdout_limit, stderr_limit)
+    platform::run(executable, args, stdout_limit, stderr_limit, wait)
 }
 
 #[cfg(not(windows))]
@@ -84,6 +102,7 @@ mod platform {
         _: &[OsString],
         _: usize,
         _: usize,
+        _: Option<std::time::Duration>,
     ) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
         Err("isolated Match decoder is unsupported on this platform".into())
     }
@@ -153,6 +172,7 @@ mod platform {
         args: &[OsString],
         stdout_limit: usize,
         stderr_limit: usize,
+        wait: Option<std::time::Duration>,
     ) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
         let executable = executable
             .canonicalize()
@@ -298,7 +318,12 @@ mod platform {
                 return Err("decoder stderr reader unavailable".into());
             }
         };
-        let wait = unsafe { WaitForSingleObject(process.process.as_raw_handle(), u32::MAX) };
+        // `u32::MAX` waits without a bound; a bounded wait that passes is a
+        // result other than `WAIT_OBJECT_0` and terminates the job below.
+        let wait_ms = wait.map_or(u32::MAX, |wait| {
+            wait.as_millis().min(u128::from(u32::MAX - 1)) as u32
+        });
+        let wait = unsafe { WaitForSingleObject(process.process.as_raw_handle(), wait_ms) };
         if wait != WAIT_OBJECT_0 {
             terminate(&process.job);
         }

@@ -260,6 +260,9 @@ pub enum BatchCorrectionAction {
     IgnoreFace,
     NotAFace,
     DeleteFaceAnalysis,
+    /// WP-089: assign currently unassigned faces to one Person. This is the
+    /// only batch action that creates an assignment where none existed.
+    AssignPerson,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,6 +292,7 @@ impl BatchCorrectionAction {
             Self::IgnoreFace => "batch_ignore_face",
             Self::NotAFace => "batch_not_a_face",
             Self::DeleteFaceAnalysis => "batch_delete_face_analysis",
+            Self::AssignPerson => "batch_assign_person",
         }
     }
 }
@@ -1949,6 +1953,126 @@ impl MatchStore {
         .map(|plan| plan.preview)
     }
 
+    /// How many leading units of a fenced selection fit one persisted
+    /// correction operation (WP-089). A batch preview bounds reversible rows
+    /// only. The operation's serialized delta is bounded as well, and a group
+    /// name reaches that bound long before the row limit, so a batch sized
+    /// by rows alone previews as applicable and then fails at apply.
+    ///
+    /// A unit is a set of faces that is applied together or not at all.
+    /// Group naming passes one face per unit: since decision D-089-7,
+    /// option A, a video track may be applied over several operations.
+    /// Units are taken in the given order and never split. Zero means the
+    /// first unit alone does not fit one operation. Nothing is written.
+    pub fn batch_correction_fitting_units(
+        &self,
+        action: BatchCorrectionAction,
+        source_person_id: Option<&str>,
+        target_person_id: Option<&str>,
+        units: &[Vec<String>],
+        fences: &BTreeMap<String, CorrectionFence>,
+    ) -> Result<usize, String> {
+        if units.is_empty() || units.iter().any(Vec::is_empty) {
+            return Err("batch sizing requires at least one non-empty unit".to_string());
+        }
+        let _guard = self.database_read_guard("Match batch correction sizing lock is poisoned")?;
+        // Same generators as a real preview, so identifier lengths are equal.
+        let operation_id = new_id("operation");
+        let planned_at = now();
+        let mut take = units.len();
+        loop {
+            let mut face_ids = units[..take].iter().flatten().cloned().collect::<Vec<_>>();
+            face_ids.sort();
+            let unit_fences = face_ids
+                .iter()
+                .map(|face_id| fences.get(face_id).cloned())
+                .collect::<Option<Vec<_>>>()
+                .ok_or("batch sizing requires exactly one fence per FaceId")?;
+            let faces = face_ids.len();
+            let plan = self.plan_batch_correction_unlocked(
+                action,
+                source_person_id.map(str::to_string),
+                target_person_id.map(str::to_string),
+                face_ids,
+                unit_fences,
+                operation_id.clone(),
+                planned_at.clone(),
+            )?;
+            let rows = plan.preview.required_reversible_rows;
+            let bytes = correction_envelope_bytes(
+                action.as_str(),
+                &plan.rows,
+                &plan.preview.face_ids,
+                &plan.preview.media_keys,
+            )?;
+            if rows <= CORRECTION_ROW_LIMIT && bytes <= CORRECTION_OPERATION_JSON_MAX_BYTES {
+                return Ok(take);
+            }
+            if take == 1 {
+                return Ok(0);
+            }
+            // Shrink to the estimated number of faces, by whole units and
+            // always by at least one unit.
+            let budget = fitting_face_estimate(faces, rows, bytes);
+            let mut kept = 0;
+            let mut kept_faces = 0;
+            for unit in &units[..take - 1] {
+                if kept_faces + unit.len() > budget {
+                    break;
+                }
+                kept_faces += unit.len();
+                kept += 1;
+            }
+            take = kept.max(1);
+        }
+    }
+
+    /// Decision D-089-7, option A: a video face stands for its whole track,
+    /// and one confirmed naming may apply a track over several operations.
+    /// A request may therefore hold part of a closed track. What it must
+    /// never do is put a second Person on a track, because the track
+    /// corrections need a track that is wholly unassigned or wholly
+    /// assigned to one Person: every stored face of the track that already
+    /// has a Person must have this one. Enforced here, at the one place
+    /// every batch Assign person is planned.
+    fn require_one_person_video_tracks_unlocked(
+        &self,
+        face_ids: &[String],
+        target_person_id: &str,
+    ) -> Result<(), String> {
+        let tracks = self.video_face_tracks_unlocked(face_ids.iter().map(String::as_str))?;
+        let mut checked = BTreeSet::new();
+        for face_id in face_ids {
+            if !face_id.starts_with("video-face-") {
+                continue;
+            }
+            let (track_id, track) = tracks
+                .track_of
+                .get(face_id)
+                .and_then(|track_id| Some((track_id, tracks.tracks.get(track_id)?)))
+                .ok_or_else(|| {
+                    format!(
+                        "video face {face_id} has no stored track; batch Assign person cannot name it"
+                    )
+                })?;
+            if !track.closed {
+                return Err(format!(
+                    "video face {face_id} belongs to a track that is still being tracked; finish or pause and finalize video tracking before naming it"
+                ));
+            }
+            if !checked.insert(track_id.as_str()) {
+                continue;
+            }
+            let people = self.assigned_people_unlocked(&track.face_ids)?;
+            if people.values().any(|person| person != target_person_id) {
+                return Err(format!(
+                    "video face {face_id} belongs to a track that already holds another Person; a video track is named as one Person"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Recompute and atomically apply one exact batch preview. No alternate
     /// batch apply route is permitted to synthesize its own preview.
     pub fn apply_batch_correction(
@@ -2054,7 +2178,9 @@ impl MatchStore {
         self.bump_revisions(&mut execution, true, false)?;
         let receipt_person_id = match preview.action {
             BatchCorrectionAction::Same => preview.source_person_id.as_deref(),
-            BatchCorrectionAction::ChangePerson => preview.target_person_id.as_deref(),
+            BatchCorrectionAction::ChangePerson | BatchCorrectionAction::AssignPerson => {
+                preview.target_person_id.as_deref()
+            }
             BatchCorrectionAction::Different
             | BatchCorrectionAction::ThisIsNot
             | BatchCorrectionAction::RemoveAssignment => preview.source_person_id.as_deref(),
@@ -2124,6 +2250,12 @@ impl MatchStore {
                 }
                 Some(self.require_unlocked::<Person>(PERSON_TABLE, target_id, "Person")?)
             }
+            BatchCorrectionAction::AssignPerson => {
+                let target_id = target_person_id
+                    .as_deref()
+                    .ok_or("batch Assign person requires a target Person")?;
+                Some(self.require_unlocked::<Person>(PERSON_TABLE, target_id, "Person")?)
+            }
             BatchCorrectionAction::Same => {
                 if target_person_id.is_some() {
                     return Err(
@@ -2143,6 +2275,9 @@ impl MatchStore {
             }
         };
 
+        if let (BatchCorrectionAction::AssignPerson, Some(target)) = (action, target.as_ref()) {
+            self.require_one_person_video_tracks_unlocked(&face_ids, &target.person_id)?;
+        }
         let mut rows = Vec::new();
         let mut media_keys = BTreeSet::new();
         let mut candidate_provenance =
@@ -2175,6 +2310,7 @@ impl MatchStore {
                 | BatchCorrectionAction::ThisIsNot
                 | BatchCorrectionAction::ChangePerson
                 | BatchCorrectionAction::RemoveAssignment => source_person_id.as_deref(),
+                BatchCorrectionAction::AssignPerson => target_person_id.as_deref(),
                 _ => assignment
                     .as_ref()
                     .map(|assignment| assignment.person_id.as_str()),
@@ -2350,6 +2486,68 @@ impl MatchStore {
                     });
                     self.append_face_suggestion_removal_deltas_unlocked(&mut rows, face_id)?;
                     self.append_trust_removal_deltas_unlocked(&mut rows, face_id)?;
+                }
+                BatchCorrectionAction::AssignPerson => {
+                    let person = target.as_ref().expect("batch assign target validated");
+                    if assignment.is_some() {
+                        return Err(format!(
+                            "face {face_id} already has an assignment; batch Assign person accepts only unassigned faces"
+                        ));
+                    }
+                    if fence.person_revisions.get(&person.person_id) != Some(&person.revision) {
+                        return Err(
+                            "batch Assign person fence does not bind the target Person".to_string()
+                        );
+                    }
+                    if self
+                        .get_one_unlocked::<FaceDisposition>(FACE_DISPOSITION_TABLE, face_id)?
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "face {face_id} is ignored or marked not a face; batch Assign person does not change dispositions"
+                        ));
+                    }
+                    if self
+                        .get_one_unlocked::<CannotLinkConstraint>(
+                            CONSTRAINT_TABLE,
+                            &cannot_link_id(face_id, &person.person_id),
+                        )?
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "face {face_id} is cannot-linked to the batch target Person"
+                        ));
+                    }
+                    // Operator truth in Unsorted with the closed group
+                    // provenance; never a trusted reference.
+                    let created = Assignment {
+                        assignment_id: face_id.clone(),
+                        face_id: face_id.clone(),
+                        person_id: person.person_id.clone(),
+                        media_key: face.media_key.clone(),
+                        look_id: None,
+                        placement: "unsorted".to_string(),
+                        state: AssignmentState::OperatorConfirmed.as_str().to_string(),
+                        provenance: GROUP_ASSIGNMENT_PROVENANCE.to_string(),
+                        locked: true,
+                        model_generation: None,
+                        calibration_generation: None,
+                        envelope_hash: None,
+                        face_revision: face.face_revision,
+                        person_revision: person.revision,
+                        operation_id: operation_id.clone(),
+                        created_at: planned_at.clone(),
+                        updated_at: planned_at.clone(),
+                    };
+                    rows.push(CorrectionRowDelta {
+                        table: CorrectionTable::Assignment,
+                        stable_id: face_id.clone(),
+                        before: None,
+                        after: Some(
+                            serde_json::to_value(created).map_err(|error| error.to_string())?,
+                        ),
+                    });
+                    self.append_face_suggestion_removal_deltas_unlocked(&mut rows, face_id)?;
                 }
                 BatchCorrectionAction::RemoveAssignment => {
                     let person = source.as_ref().expect("batch remove source validated");
@@ -4359,6 +4557,14 @@ impl MatchStore {
         }
         let (calibration_upserts, _) = self.calibration_invalidation_rows_unlocked("wp084_undo")?;
         owned_upserts.extend(calibration_upserts);
+        // WP-089: an undone face is re-evaluated by the next grouping pass.
+        // The groups it leaves are recounted in this same transaction.
+        self.push_unnamed_group_departures_unlocked(
+            &envelope.face_ids,
+            &mut owned_upserts,
+            &mut owned_deletes,
+        )?;
+        dedup_owned_deletes(&mut owned_deletes);
         self.commit_owned_unlocked(&owned_upserts, &owned_deletes)?;
         if envelope.identity_changed {
             let _ = self.reconcile_trusted_search_unlocked();
@@ -5083,6 +5289,15 @@ impl MatchStore {
                 self.calibration_invalidation_rows_unlocked("wp084_correction")?;
             owned_upserts.extend(calibration_upserts);
         }
+        // WP-089: a corrected face leaves its regenerable unnamed group and
+        // its deferral record in the same transaction, and the group's
+        // counts and exemplars are recomputed in it too, so a group never
+        // shows, counts, or compares against a face that just left it.
+        self.push_unnamed_group_departures_unlocked(
+            &face_ids,
+            &mut owned_upserts,
+            &mut owned_deletes,
+        )?;
         dedup_owned_deletes(&mut owned_deletes);
         self.commit_owned_unlocked(&owned_upserts, &owned_deletes)?;
         if identity_changed {
@@ -5098,6 +5313,60 @@ impl MatchStore {
             identity_revision: execution.identity_revision,
             catalog_revision: execution.catalog_revision,
         })
+    }
+
+    /// Rows that take `face_ids` out of their regenerable unnamed groups:
+    /// the member and deferral deletes, and the recounted or emptied group
+    /// rows, all for the caller's one transaction.
+    fn push_unnamed_group_departures_unlocked(
+        &self,
+        face_ids: &[String],
+        upserts: &mut Vec<(String, String, Value)>,
+        deletes: &mut Vec<(String, String)>,
+    ) -> Result<(), String> {
+        let departures = self.grouping_departure_rows_unlocked(face_ids)?;
+        if departures.departed.is_empty() {
+            return Ok(());
+        }
+        // A face that leaves a group or its deferral record and still has no
+        // Person and no disposition after this transaction is evaluated
+        // again: the next pass is queued in the same transaction. This covers
+        // every correction that disturbs grouping without assigning the
+        // face, such as a video track split or Not sure.
+        let settled = upserts
+            .iter()
+            .filter(|(table, _, _)| table == ASSIGNMENT_TABLE || table == FACE_DISPOSITION_TABLE)
+            .map(|(_, id, _)| id.as_str())
+            .collect::<BTreeSet<_>>();
+        let regroup = departures
+            .departed
+            .iter()
+            .any(|face_id| !settled.contains(face_id.as_str()));
+        let current = self.grouping_state_unlocked()?;
+        let mut state = current.clone();
+        state.carry_counts(&current, departures.counts);
+        if regroup {
+            state.requested_epoch += 1;
+        }
+        state.updated_at = now();
+        upserts.push((
+            super::grouping::GROUPING_STATE_TABLE.to_string(),
+            super::grouping::STATE_ID.to_string(),
+            serde_json::to_value(&state).map_err(|error| error.to_string())?,
+        ));
+        upserts.extend(
+            departures
+                .upserts
+                .into_iter()
+                .map(|(table, id, value)| (table.to_string(), id, value)),
+        );
+        deletes.extend(
+            departures
+                .deletes
+                .into_iter()
+                .map(|(table, id)| (table.to_string(), id)),
+        );
+        Ok(())
     }
 
     pub(super) fn commit_owned_unlocked(
@@ -7172,6 +7441,38 @@ fn validate_batch_selection(face_ids: &[String], fences: &[CorrectionFence]) -> 
         return Err("batch correction fences must match canonical FaceId order".to_string());
     }
     Ok(())
+}
+
+/// Serialized size of the delta envelope a correction of these rows persists
+/// as `after_json`. The two flags are written as `false`, the longer literal,
+/// so the result is never below the real size.
+fn correction_envelope_bytes(
+    kind: &str,
+    rows: &[CorrectionRowDelta],
+    face_ids: &[String],
+    media_keys: &[String],
+) -> Result<usize, String> {
+    serde_json::to_string(&CorrectionDeltaEnvelope {
+        version: CORRECTION_DELTA_VERSION,
+        kind: kind.to_string(),
+        rows: rows.to_vec(),
+        face_ids: face_ids.to_vec(),
+        media_keys: media_keys.to_vec(),
+        identity_changed: false,
+        catalog_changed: false,
+    })
+    .map(|encoded| encoded.len())
+    .map_err(|error| error.to_string())
+}
+
+/// Faces to try next when `take` faces needed `rows` rows and `bytes`
+/// serialized bytes. It shrinks in proportion to the larger overshoot with a
+/// margin, always by at least one face, and never below one face.
+fn fitting_face_estimate(take: usize, rows: usize, bytes: usize) -> usize {
+    let scale = (CORRECTION_OPERATION_JSON_MAX_BYTES as f64 / bytes.max(1) as f64)
+        .min(CORRECTION_ROW_LIMIT as f64 / rows.max(1) as f64)
+        .min(1.0);
+    ((take as f64 * scale * 0.9) as usize).clamp(1, take.saturating_sub(1).max(1))
 }
 
 fn ensure_within_delta_limit(required_reversible_rows: usize) -> Result<(), String> {

@@ -227,8 +227,26 @@ impl MatchStore {
     }
 
     pub(super) fn video_density_family_unlocked(&self, track_id: &str) -> Result<String, String> {
+        self.video_track_scene_unlocked(track_id)
+            .map(|(family, _)| family)
+    }
+
+    /// Density family and snapshot of one track from a single read of its
+    /// rows (WP-089 grouping needs both for every video face).
+    pub(super) fn video_track_scene_unlocked(
+        &self,
+        track_id: &str,
+    ) -> Result<(String, VideoTrackSnapshot), String> {
         let rows = self.video_rows_unlocked("track_id", track_id)?;
         let snapshot = video_track_snapshot(rows.clone())?;
+        let family = Self::video_density_family(&rows, &snapshot)?;
+        Ok((family, snapshot))
+    }
+
+    fn video_density_family(
+        rows: &[StoredVideoObservation],
+        snapshot: &VideoTrackSnapshot,
+    ) -> Result<String, String> {
         let first_id = &snapshot.observations[0].observation_id;
         let first = rows
             .iter()

@@ -723,6 +723,11 @@ impl MatchStore {
              DELETE match_trusted_index_build;
              DELETE match_suggestion;
              DELETE match_people_projection;
+             DELETE match_machine_cluster;
+             DELETE match_machine_cluster_member;
+             DELETE match_machine_cluster_link;
+             DELETE match_grouping_deferred;
+             DELETE match_grouping_state;
              {injected_statement}
              UPSERT match_execution:global CONTENT $execution;
              DELETE match_recovery_face_closure WHERE run_id = $closure_run_id;
@@ -1482,6 +1487,11 @@ impl MatchStore {
                  DELETE match_worker_quarantine;
                  DELETE match_model_generation;
                  DELETE match_people_projection;
+                 DELETE match_machine_cluster;
+                 DELETE match_machine_cluster_member;
+                 DELETE match_machine_cluster_link;
+                 DELETE match_grouping_deferred;
+                 DELETE match_grouping_state;
                  DELETE match_index_root;
                  DELETE match_recovery_face_closure;
                  DELETE match_execution;
@@ -1790,15 +1800,8 @@ impl MatchStore {
             )?,
             disposition: MatchClearDisposition::RetainSchemaAuthority,
         });
-        tables.push(MatchClearTableDisposition {
-            manifest: empty_manifest(
-                "match_machine_cluster",
-                "cluster_id",
-                MatchStateClass::Absent,
-                MatchStatePartition::MachineClustersAbsent,
-            )?,
-            disposition: MatchClearDisposition::Absent,
-        });
+        // WP-089: machine clusters are real regenerable tables now and are
+        // deleted through `clear_delete_table_specs`.
         tables.sort_by(|left, right| left.manifest.table.cmp(&right.manifest.table));
         let state_digest = digest_serialized(&(
             RECOVERY_CONTRACT_VERSION,
@@ -2217,12 +2220,23 @@ impl MatchStore {
             MatchStatePartition::All,
             false,
         )?);
-        manifests.push(empty_manifest(
-            "match_machine_cluster",
-            "cluster_id",
-            MatchStateClass::Absent,
-            MatchStatePartition::MachineClustersAbsent,
-        )?);
+        // WP-089: every unnamed-group table is regenerable and removed by a
+        // rebuild; none of them holds operator truth.
+        let mut machine_cluster_rows = 0usize;
+        for (table, stable_id_field) in super::grouping::GROUPING_TABLES {
+            let manifest = self.recovery_manifest_unlocked(
+                table,
+                stable_id_field,
+                MatchStateClass::Regenerable,
+                MatchStatePartition::All,
+                true,
+                &mut budget,
+            )?;
+            machine_cluster_rows = machine_cluster_rows
+                .checked_add(manifest.row_count)
+                .ok_or("Match rebuild machine-cluster row count overflow")?;
+            manifests.push(manifest);
+        }
         manifests.sort_by(|left, right| {
             (&left.table, left.partition).cmp(&(&right.table, right.partition))
         });
@@ -2235,7 +2249,7 @@ impl MatchStore {
             suggestions: suggestions_count,
             projections: projections_count,
             strict_automatic_assignments: strict_count,
-            machine_clusters: 0,
+            machine_clusters: machine_cluster_rows,
             total_rows: [
                 derived_face_count,
                 embeddings_count,
@@ -2244,6 +2258,7 @@ impl MatchStore {
                 suggestions_count,
                 projections_count,
                 strict_count,
+                machine_cluster_rows,
             ]
             .into_iter()
             .try_fold(0usize, |total, count| {
@@ -2378,15 +2393,6 @@ fn manifest_for(
     Ok(manifest.finish())
 }
 
-fn empty_manifest(
-    table: &'static str,
-    stable_id_field: &'static str,
-    state_class: MatchStateClass,
-    partition: MatchStatePartition,
-) -> Result<MatchTableManifest, String> {
-    Ok(ManifestAccumulator::new(table, stable_id_field, state_class, partition, false).finish())
-}
-
 fn digest_serialized(value: &impl Serialize) -> Result<String, String> {
     let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
@@ -2510,12 +2516,32 @@ fn clear_delete_table_specs() -> Vec<(&'static str, &'static str, MatchStateClas
         (PROJECTION_TABLE, "media_key", MatchStateClass::Regenerable),
         (ROOT_CONFIG_TABLE, "root_id", MatchStateClass::Configuration),
     ]
+    .into_iter()
+    .chain(
+        super::grouping::GROUPING_TABLES
+            .into_iter()
+            .map(|(table, stable_id_field)| (table, stable_id_field, MatchStateClass::Regenerable)),
+    )
+    .collect()
+}
+
+/// Regenerable tables that a clear deletes but never journals for rollback.
+fn clear_unjournaled_regenerable_tables() -> BTreeSet<&'static str> {
+    [EMBEDDING_TABLE, TRUSTED_SEARCH_TABLE]
+        .into_iter()
+        .chain(
+            super::grouping::GROUPING_TABLES
+                .into_iter()
+                .map(|(table, _)| table),
+        )
+        .collect()
 }
 
 fn clear_rollback_table_specs() -> Vec<(&'static str, &'static str, MatchStateClass)> {
+    let unjournaled = clear_unjournaled_regenerable_tables();
     clear_delete_table_specs()
         .into_iter()
-        .filter(|(table, _, _)| !matches!(*table, EMBEDDING_TABLE | TRUSTED_SEARCH_TABLE))
+        .filter(|(table, _, _)| !unjournaled.contains(table))
         .collect()
 }
 
@@ -2544,9 +2570,7 @@ fn clear_rollback_inventory_matches(
         .into_iter()
         .map(|(table, _, _)| table)
         .collect::<BTreeSet<_>>();
-    let excluded_vectors = [EMBEDDING_TABLE, TRUSTED_SEARCH_TABLE]
-        .into_iter()
-        .collect::<BTreeSet<_>>();
+    let excluded_vectors = clear_unjournaled_regenerable_tables();
     let expected_tables = expected
         .tables
         .iter()
@@ -4926,11 +4950,15 @@ mod tests {
         assert_eq!(preview.affected.strict_automatic_assignments, 1);
         assert_eq!(preview.affected.machine_clusters, 0);
         assert_eq!(preview.affected.total_rows, 12);
-        assert!(preview.manifests.iter().any(|manifest| {
-            manifest.table == "match_machine_cluster"
-                && manifest.state_class == MatchStateClass::Absent
-                && manifest.row_count == 0
-        }));
+        // WP-089: every unnamed-group table is a regenerable rebuild target.
+        for (table, _) in super::super::grouping::GROUPING_TABLES {
+            assert!(preview.manifests.iter().any(|manifest| {
+                manifest.table == table
+                    && manifest.state_class == MatchStateClass::Regenerable
+                    && manifest.selected_for_rebuild
+                    && manifest.row_count == 0
+            }));
+        }
 
         let receipt = store.rebuild_match_analysis(&preview).unwrap();
         assert_eq!(receipt.kind, "rebuild_match_analysis");

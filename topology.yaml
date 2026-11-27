@@ -603,7 +603,7 @@ media_browser:
 
 match:
   status: implementation_in_progress_activation_fail_closed
-  workpackets: [WP-080, WP-081, WP-082, WP-083, WP-084, WP-085, WP-086, WP-087]
+  workpackets: [WP-080, WP-081, WP-082, WP-083, WP-084, WP-085, WP-086, WP-087, WP-089]
   implemented_workpackets: [WP-080, WP-081, WP-082, WP-083, WP-084, WP-085]
   hard_predecessor: WP-079
   hard_predecessor_status: satisfied
@@ -679,6 +679,64 @@ match:
     safe_unit_ms: 2000
     acceleration_promotion: pending_parity_packaging_fallback_throughput_and_foreground_budget_proof
     inspector_presets: [match_video_appearances, match_cluster_review]
+  unnamed_groups:
+    workpacket: WP-089
+    status: implementation_in_progress
+    validation_status: focused_tests_58_of_58_pass_inspector_passes_boundary_review_findings_fixed_calibration_real_group_walkthrough_protocol_measurements_and_full_suite_pending
+    spec_anchor: specs/app-spec.md section 17.10
+    schema_version: 23
+    new_store_schema: base_schema_at_22_then_the_same_22_to_23_step_as_an_upgrade_in_its_own_transaction
+    grouping_owner: product/src/match_store/grouping.rs
+    projection_owner: product/src/match_store/grouping/pages.rs
+    worker_owner: product/src/service_match_groups.rs
+    ui_owner: product/src/ui_match_groups.rs
+    face_crop_owner: product/src/media_thumbs.rs
+    naming_owner: product/src/match_store/corrections.rs
+    policy: {version: unnamed-grouping-policy-v1, presets: [strict, balanced], default_preset: strict, values: provisional_until_operator_library_dry_run}
+    regenerable_tables: [match_machine_cluster, match_machine_cluster_member, match_machine_cluster_link, match_grouping_deferred, match_grouping_state]
+    identity_truth_written_by_grouping: none
+    job: one_dedicated_resumable_background_worker_not_an_asset_stage
+    safe_unit: one_seed_or_one_bounded_phase_page_or_one_bounded_video_track_read_inside_one_2000_ms_database_unit
+    phases: [idle, reset, prune, probe, seed]
+    starvation: unit_that_never_got_the_database_lane_is_repeated_and_raises_no_hold
+    admission: operator_pause_and_every_transient_hold_checked_before_each_unit_with_one_governor_lease
+    triggers: [index_worker_stopped_for_a_job_with_analysed_assets, job_with_analysed_assets_cancelled_without_a_running_worker, correction_that_frees_faces, correction_that_takes_a_face_out_of_its_group_without_a_person_queued_in_its_own_transaction, video_track_remove, video_track_split, identity_import_rollback_and_recovery_restore, confirmed_regroup, opening_match_unidentified_on_a_never_grouped_store_or_a_pending_pass]
+    session_arming: a_pass_left_pending_by_an_earlier_session_continues_only_after_a_trigger_opening_match_unidentified_resume_all_or_a_per_job_resume_never_because_a_hold_ended
+    never_started_by: [match_store_initialization, media_browsing, read_only_commands]
+    neighbour_query: bare_HNSW_candidates_then_generation_filter_and_exact_cosine_then_eligibility_of_every_row_at_or_above_the_link_similarity_then_the_nearest_64_eligible
+    open_video_tracks: faces_of_a_track_that_is_still_followed_wait_unrecorded_until_it_is_closed
+    join_rule: every_exemplar_of_exactly_one_group_at_or_above_the_density_floor_and_no_same_image_conflict
+    dissolve_rule: group_below_the_density_floor_or_with_exemplars_of_fewer_families_than_the_floor_takes_no_face_and_is_dissolved_by_the_next_pass
+    exemplar_replacement: lost_exemplars_are_replaced_from_a_bounded_sample_of_members_of_other_families_when_a_face_leaves
+    row_counts: kept_in_the_state_row_by_every_writer_in_its_own_transaction_no_table_is_counted
+    departure_recount: bounded_by_the_leaving_faces_and_the_members_sharing_their_file_content_never_a_whole_group
+    regroup: writes_one_state_row_the_next_pass_removes_old_rows_in_bounded_pages
+    ungrouped_media: {listed: media_with_an_eligible_face_a_pass_left_in_no_group, source: match_grouping_deferred.listed_media_key_through_index_match_grouping_deferred_listed, paging: continuation_by_media_key_no_offset_no_total}
+    video_track_naming: {decision: D-089-7_option_A_decided_2026-11-27, as_built: every_stored_face_of_a_closed_track_over_several_steps_of_one_confirmation_listed_faces_last, store_rule: part_of_a_closed_track_is_accepted_a_second_person_on_a_track_is_refused, partly_named: only_while_a_naming_runs_or_after_one_that_stopped_or_failed_reported_by_the_view, left_out: [open, another_person_or_a_disposition_on_a_face, shared_with_another_group, excluded_from_the_chosen_person, partly_deselected]}
+    new_group_rule: conservative_unnamed_kernel_over_seed_and_ungrouped_neighbours_with_same_image_cannot_links
+    same_image_conflict: different_faces_of_one_still_content_or_time_overlapping_tracks_of_one_video_stream
+    naming_action: {wire_action: assign_person, operation_kind: batch_assign_person, provenance: operator_group_assignment_v1, state: operator_confirmed, placement: unsorted, confirmation_face_limit: 1024, step: first_faces_that_fit_one_persisted_operation_by_rows_and_serialized_bytes, step_candidates: 96, group_recount: same_transaction_as_the_correction, video_face_unit: every_stored_face_of_a_closed_track_or_none_enforced_in_the_batch_plan_and_never_split_by_a_step, trusted_reference: never}
+    likely_person_hint: display_order_only_from_operator_confirmed_faces_at_most_five_no_score_no_write
+    intents: [open_groups, open_group, open_ungrouped, group_request]
+    maintenance_actions: [regroup_unnamed, grouping_dry_run]
+    direct_command: match_grouping_dry_run
+    cli_owner: product/src/lib.rs
+    open_in_viewer: {operator: right_click_face_opens_its_folder_in_a_media_tab_with_the_file_selected, model: match_intent_open_media_faces_with_media_key_from_open_group_receipt}
+    status_path: match_status.grouping
+    live_status_path: match_intent_open_groups_receipt_result.grouping_because_match_status_cannot_open_a_store_the_gui_owns
+    worker_status_path: match_intent_open_groups_receipt_result.grouping.worker_and_result.worker_with_active_and_last_failure_code
+    dry_run_in_gui: holds_no_match_busy_state_one_at_a_time_stopped_by_pause_all_workspace_switch_and_shutdown
+    group_route_fields: unused_fields_are_rejected_open_ungrouped_takes_id_as_continuation_and_no_offset
+    frame_evidence: {tool: facial-cli_ui-inspect_--tab_match, presets: [match_groups_large, match_group_large], output: <preset>.frames.json, gate: p95_at_most_16700_us_and_match_work_counters_unchanged, kind: inspector_component_not_the_packaged_reference_display_protocol}
+    test_surfaces: {store: product/src/match_store/grouping/tests.rs, service_worker: product/src/service_match_groups.rs, view_state: product/src/ui_match_groups.rs, intents_and_maintenance: product/src/api.rs, cli: product/src/lib.rs, face_crops: product/src/media_thumbs.rs, focused_filter: wp089_}
+    index_probe_states: [not_run, passed, index_omission_suspected, insufficient_sample, index_plan_unverified, probe_unavailable]
+    face_crop_cache: <workspace_root>/.facial/media/thumbs/face-crops
+    face_crop_sources: {still: exif_oriented_image, video: exact_decoded_frame_by_pts_timebase_and_stream_through_product/src/match_video_decode.rs, video_frame_unavailable: placeholder_never_other_pixels}
+    open_operator_decisions: []
+    decided_operator_decisions: {D-089-1_to_5: "2026-11-26", D-089-6_to_8: "2026-11-27", D-089-7_decided_again_as_option_A: "2026-11-27"}
+    static_review: governance/workpackets/wp-089-match-unnamed-face-groups-v1.yaml notes dated 2026-11-27
+    recovery: rebuild_and_clear_delete_every_group_row_and_face_crop; identity_export_excludes_them
+    inspector_presets: [match_groups, match_groups_empty, match_groups_running, match_groups_waiting, match_groups_large, match_groups_large_end, match_groups_large_last, match_group_detail, match_group_preview, match_group_over_limit, match_group_tracks, match_group_running, match_group_large, match_group_compact, match_group_high_font, match_ungrouped, match_ungrouped_end, match_ungrouped_last]
   runtime_decision:
     workpacket: WP-080
     canonical_artifact: governance/validation/wp-080-tract-runtime-decision-v1.yaml
@@ -709,7 +767,7 @@ match:
     catalog_page: SurrealDB_bounded_query_then_virtualized_Match_People_rows
     gallery_page: SurrealDB_match_assignment_composite_person_id_media_key_index_distinct_bounded_page_then_bounded_source_path_resolution_without_filesystem_scan
     assignment_schema: {version: 10, denormalized_media_key: required, migration: verified_v9_face_backfill_fail_closed_on_orphan, rekey: atomic_with_face_and_assignment}
-    unidentified_page: bounded_200-row_face_query_with_direct_match_assignment_record-existence_lookup_and_no_all-assignment_intermediate
+    unidentified_page: WP-089_unnamed_groups_largest_first_and_ungrouped_media_in_bounded_pages; see match.unnamed_groups
     cover_thumbnail: canonical_gallery_media_path_through_shared_thumbnail_engine
     settings_projection: execution_roots_jobs_and_bounded_failures_with_zero_Person_rows
     source_path_privacy: durable_job_asset_and_Settings_failure_only_excluded_from_public_snapshot

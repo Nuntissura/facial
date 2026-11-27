@@ -35,6 +35,10 @@ use crate::{
     theme,
 };
 
+/// WP-089: Match -> Unidentified unnamed face groups.
+#[path = "ui_match_groups.rs"]
+mod match_groups;
+
 /// Disk-first manual is loaded at runtime; this is the compiled-in fallback used
 /// only when product/docs/MANUAL.md cannot be read.
 const EMBEDDED_MANUAL: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/MANUAL.md"));
@@ -154,6 +158,8 @@ struct MatchNavigationContext {
     workspace_root: PathBuf,
     subview: MatchSubview,
     person_id: Option<String>,
+    /// WP-089: which Unidentified view (list, one group, ungrouped) is open.
+    groups_view: match_groups::MatchGroupsView,
     settings: bool,
     settings_category: u8,
     immersive: bool,
@@ -785,6 +791,12 @@ enum CompareWorkEvent {
         key: MatchBatchPreflightKey,
         result: Result<BTreeMap<String, Result<serde_json::Value, String>>, String>,
     },
+    /// WP-089: one off-render result for the Unidentified group views.
+    MatchGroupWorkReady {
+        generation: u64,
+        work: match_groups::MatchGroupWork,
+        result: Result<serde_json::Value, String>,
+    },
 }
 
 struct MatchIntentOutcome {
@@ -796,6 +808,8 @@ struct MatchIntentOutcome {
     gallery: Option<serde_json::Value>,
     viewer_snapshot: Option<(String, u64, serde_json::Value)>,
     person_faces_snapshot: Option<(String, serde_json::Value)>,
+    /// WP-089: group projection adopted by the Unidentified view.
+    group_view: Option<match_groups::MatchGroupViewUpdate>,
 }
 
 struct MatchCorrectionOutcome {
@@ -1935,6 +1949,8 @@ pub struct FacialApp {
     last_rendered_sensitive_match: bool,
     pending_match_model_intent: Option<String>,
     queued_match_correction_intent: Option<String>,
+    /// WP-089: intent id of the calibration dry run that is running.
+    match_dry_run_intent: Option<String>,
     match_subview: MatchSubview,
     match_snapshot: serde_json::Value,
     match_public_snapshot: serde_json::Value,
@@ -2004,6 +2020,8 @@ pub struct FacialApp {
     match_diagnostics_receipt_tx: Option<mpsc::SyncSender<MatchDiagnosticsReceiptTask>>,
     match_diagnostics_receipt_writer_failed: bool,
     match_autocomplete_loading: bool,
+    /// WP-089: transient Match -> Unidentified group view state.
+    match_groups: match_groups::MatchGroupsUi,
 }
 
 impl FacialApp {
@@ -2017,6 +2035,7 @@ impl FacialApp {
         let key = crate::media_thumbs::ThumbKey {
             path: path.clone(),
             edge: EDGE,
+            crop: None,
         };
         if self.thumb_textures.get(&key).is_some() {
             return Ok(true);
@@ -2503,6 +2522,10 @@ impl FacialApp {
             "batch_repair_unavailable" => "One action-specific preview is unavailable".to_string(),
             _ => "Match fixture ready".to_string(),
         };
+        // WP-089: group presets replace the Unidentified projection only.
+        if self.debug_match_groups_fixture(preset) {
+            self.match_message = "Unnamed group fixture ready".to_string();
+        }
     }
 
     pub fn new(cc: &eframe::CreationContext<'_>, service: FacialService) -> Self {
@@ -2943,6 +2966,7 @@ impl FacialApp {
             last_rendered_sensitive_match: false,
             pending_match_model_intent: None,
             queued_match_correction_intent: None,
+            match_dry_run_intent: None,
             match_subview: MatchSubview::People,
             match_snapshot: serde_json::Value::Null,
             match_public_snapshot: serde_json::json!({
@@ -2983,6 +3007,7 @@ impl FacialApp {
             match_batch_preflight_key: None,
             match_batch_preflight_loading: false,
             match_batch_preflight_error: None,
+            match_groups: match_groups::MatchGroupsUi::default(),
             match_person_name: String::new(),
             match_person_aliases: String::new(),
             match_root_path: String::new(),
@@ -5822,6 +5847,7 @@ impl FacialApp {
                                 outcome.gallery = None;
                                 outcome.viewer_snapshot = None;
                                 outcome.person_faces_snapshot = None;
+                                outcome.group_view = None;
                                 outcome
                                     .message
                                     .push_str("; presentation skipped after navigation or viewer request change");
@@ -5923,6 +5949,9 @@ impl FacialApp {
                                 self.clear_match_split_preflight();
                                 let _ = self.request_match_split_preflight(ctx);
                             }
+                            if let Some(update) = outcome.group_view {
+                                self.apply_match_group_view_update(update);
+                            }
                             if owner_paths.is_none() || presentation_current {
                                 self.match_message = outcome.message.clone();
                             }
@@ -5967,6 +5996,26 @@ impl FacialApp {
                     }
                     ctx.request_repaint();
                 }
+                CompareWorkEvent::MatchMaintenanceReady { command, result }
+                    if self.match_dry_run_intent.as_deref() == Some(command.action_id.as_str()) =>
+                {
+                    // WP-089: the dry run held no latch and changed nothing,
+                    // so nothing is released, invalidated or read again.
+                    self.match_dry_run_intent = None;
+                    match result {
+                        Ok(receipt) => {
+                            let message = match_maintenance_success_message(&command, &receipt);
+                            self.finish_background_match_intent(command, true, message, receipt);
+                        }
+                        Err(error) => self.finish_background_match_intent(
+                            command,
+                            false,
+                            error,
+                            serde_json::Value::Null,
+                        ),
+                    }
+                    ctx.request_repaint();
+                }
                 CompareWorkEvent::MatchMaintenanceReady { command, result } => {
                     self.pending_match_model_intent = None;
                     self.match_snapshot_loading = false;
@@ -5974,6 +6023,39 @@ impl FacialApp {
                         Ok(receipt) => {
                             self.invalidate_media_person_search_index();
                             self.refresh_active_match_person_gallery(Some(ctx.clone()));
+                            // WP-089: rebuild, clear, import and regroup all
+                            // change or remove unnamed groups. The read-only
+                            // dry run changes nothing and leaves an open
+                            // group, its selection and its preview alone.
+                            let maintenance = match &command.command {
+                                CommandKind::MatchMaintenance(request) => Some(request.action),
+                                _ => None,
+                            };
+                            if maintenance != Some(api::MatchMaintenanceAction::GroupingDryRun) {
+                                self.invalidate_match_group_projections();
+                            }
+                            // The operations of this session's namings are
+                            // gone or no longer the newest state.
+                            if matches!(
+                                maintenance,
+                                Some(
+                                    api::MatchMaintenanceAction::ClearAllMatchData
+                                        | api::MatchMaintenanceAction::IdentityImport
+                                        | api::MatchMaintenanceAction::IdentityImportRollback
+                                        | api::MatchMaintenanceAction::RestoreRecoveryBundle
+                                )
+                            ) {
+                                self.forget_match_group_undo();
+                            }
+                            if matches!(
+                                maintenance,
+                                Some(
+                                    api::MatchMaintenanceAction::RebuildMatchAnalysis
+                                        | api::MatchMaintenanceAction::ClearAllMatchData
+                                )
+                            ) {
+                                self.purge_match_face_crops();
+                            }
                             self.match_message =
                                 match_maintenance_success_message(&command, &receipt);
                             self.compare_action_message = self.match_message.clone();
@@ -6012,12 +6094,20 @@ impl FacialApp {
                     self.pending_match_model_intent = None;
                     self.queued_match_correction_intent = None;
                     self.match_snapshot_loading = false;
+                    let correction_action_id = command.action_id.clone();
                     match result {
                         Ok(mut outcome) => {
                             self.invalidate_media_person_search_index();
                             self.clear_match_person_edit_preflights();
                             self.clear_match_split_preflight();
                             self.clear_match_batch_preflights();
+                            // WP-089: identity changed; group projections are
+                            // stale, and a step of a group run advances it.
+                            self.after_match_correction_for_groups(
+                                ctx,
+                                &correction_action_id,
+                                &outcome.result,
+                            );
                             if presentation_current {
                                 self.refresh_active_match_person_gallery(Some(ctx.clone()));
                                 self.match_public_snapshot = outcome.public_result;
@@ -6062,6 +6152,11 @@ impl FacialApp {
                             }
                         }
                         Err(error) => {
+                            // WP-089: a failed step stops a group run.
+                            self.after_match_correction_failed_for_groups(
+                                &correction_action_id,
+                                &error,
+                            );
                             let stale = {
                                 let normalized = error.to_ascii_lowercase();
                                 normalized.contains("stale")
@@ -6226,6 +6321,14 @@ impl FacialApp {
                             }
                         }
                     }
+                    ctx.request_repaint();
+                }
+                CompareWorkEvent::MatchGroupWorkReady {
+                    generation,
+                    work,
+                    result,
+                } => {
+                    self.apply_match_group_work(ctx, generation, work, result);
                     ctx.request_repaint();
                 }
             }
@@ -8841,6 +8944,7 @@ impl FacialApp {
             workspace_root: self.config.workspace_root.clone(),
             subview: self.match_subview,
             person_id: self.match_selected_person.clone(),
+            groups_view: self.match_groups.view.clone(),
             settings: self.media_explorer.show_settings
                 || self.settings_backdrop_requested_at.is_some(),
             settings_category: self.media_explorer.settings_category,
@@ -8992,6 +9096,20 @@ impl FacialApp {
                 self.active_tab = Tab::Match;
                 self.match_subview = MatchSubview::People;
             }
+            // WP-089: navigate first so the navigation fence binds the
+            // requested Unidentified view.
+            "open_groups" | "open_group" | "open_ungrouped" => {
+                self.active_tab = Tab::Match;
+                self.match_subview = MatchSubview::Unidentified;
+                let view = match (&command.command, action.as_str()) {
+                    (CommandKind::MatchIntent { id: Some(id), .. }, "open_group") => {
+                        match_groups::MatchGroupsView::Group(id.clone())
+                    }
+                    (_, "open_ungrouped") => match_groups::MatchGroupsView::Ungrouped,
+                    _ => match_groups::MatchGroupsView::Groups,
+                };
+                self.set_match_groups_view(view);
+            }
             _ => {}
         }
         self.match_snapshot_loading = true;
@@ -9080,8 +9198,71 @@ impl FacialApp {
                 let mut settings_snapshot = None;
                 let mut viewer_snapshot = None;
                 let mut person_faces_snapshot = None;
+                let mut group_view = None;
                 let mut explicit_terminal_result = None;
                 let message = match action.as_str() {
+                    // WP-089 unnamed-group routes. Receipts carry ids, counts
+                    // and fences only; crops and source paths stay in the UI.
+                    "open_groups" => {
+                        let page =
+                            service.match_unnamed_groups(requested_offset.unwrap_or(0), 64)?;
+                        // The live route to the grouping status: `match_status`
+                        // cannot open a store that this GUI owns.
+                        let mut receipt = match_groups::match_groups_receipt(&page);
+                        receipt["grouping"] = service.match_unnamed_grouping_status()?;
+                        explicit_terminal_result = Some(receipt);
+                        group_view = Some(match_groups::MatchGroupViewUpdate::Groups(page));
+                        "Unnamed groups opened".to_string()
+                    }
+                    "open_group" => {
+                        let cluster_id = id.as_deref().unwrap_or_default();
+                        let detail = service.match_unnamed_group(
+                            cluster_id,
+                            requested_offset.unwrap_or(0),
+                            256,
+                        )?;
+                        explicit_terminal_result = Some(match_groups::match_group_receipt(&detail));
+                        group_view = Some(match_groups::MatchGroupViewUpdate::Group(
+                            cluster_id.to_string(),
+                            detail,
+                        ));
+                        format!("Unnamed group {cluster_id} opened")
+                    }
+                    "open_ungrouped" => {
+                        // `id` is the `next_after` of the page before; without
+                        // it the first page is read.
+                        let page = service
+                            .match_ungrouped_media(id.as_deref().unwrap_or_default(), 256)?;
+                        explicit_terminal_result =
+                            Some(match_groups::match_ungrouped_receipt(&page));
+                        group_view = Some(match_groups::MatchGroupViewUpdate::Ungrouped(page));
+                        "Ungrouped media opened".to_string()
+                    }
+                    "group_request" => {
+                        use crate::api::MatchCorrectionAction as Correction;
+                        let cluster_id = id.as_deref().unwrap_or_default();
+                        let correction = match (name.as_deref(), target_id.as_deref()) {
+                            (Some("ignore_face"), None) => Correction::IgnoreFace,
+                            (Some("not_a_face"), None) => Correction::NotAFace,
+                            (None, Some(_)) => Correction::AssignPerson,
+                            _ => {
+                                return Err(
+                                    "group_request needs a target Person, or the name ignore_face or not_a_face"
+                                        .into(),
+                                )
+                            }
+                        };
+                        // The canonical selection is every member of the
+                        // group, taken in steps that each fit one persisted
+                        // operation; nothing is written by building a request.
+                        explicit_terminal_result = Some(service.match_group_correction_request(
+                            cluster_id,
+                            crate::match_store::GroupSelectionScope::AllExcept(&BTreeSet::new()),
+                            correction,
+                            target_id.as_deref(),
+                        )?);
+                        format!("Exact correction request for unnamed group {cluster_id} built")
+                    }
                     "open_people" | "open_suggestions" | "open_unidentified" | "refresh" => {
                         ui_snapshot = Some(service.match_ui_snapshot(catalog_offset, 256)?);
                         if action == "refresh" {
@@ -9278,6 +9459,7 @@ impl FacialApp {
                     gallery,
                     viewer_snapshot,
                     person_faces_snapshot,
+                    group_view,
                 })
             })();
             let _ = tx.send(CompareWorkEvent::MatchIntentReady {
@@ -10249,20 +10431,60 @@ impl FacialApp {
             CommandKind::MatchMaintenance(request) => request.clone(),
             _ => return false,
         };
-        self.match_snapshot_loading = true;
-        self.match_message = format!("{:?} in progress…", request.action);
-        self.pending_match_model_intent = Some(command.action_id.clone());
+        let dry_run = request.action == api::MatchMaintenanceAction::GroupingDryRun;
+        if dry_run {
+            // WP-089: the read-only dry run can take minutes on a large
+            // library. It writes nothing, so it does not take the Match busy
+            // latch: corrections and naming stay available while it runs.
+            // One runs at a time; Pause all, a workspace switch and shutdown
+            // stop it.
+            if self.match_dry_run_intent.is_some() {
+                self.finish_background_match_intent(
+                    command,
+                    false,
+                    "match_grouping_dry_run_already_running".to_string(),
+                    serde_json::Value::Null,
+                );
+                return true;
+            }
+            self.match_dry_run_intent = Some(command.action_id.clone());
+        } else {
+            self.match_snapshot_loading = true;
+            self.match_message = format!("{:?} in progress…", request.action);
+            self.pending_match_model_intent = Some(command.action_id.clone());
+        }
         let service = Arc::clone(&self.service);
         let tx = self.compare_work_tx.clone();
         let repaint = ctx.clone();
         let work_command = command.clone();
         thread::spawn(move || {
-            let result = service
-                .lock()
-                .map_err(|_| "Match service lock is poisoned".to_string())
-                .and_then(|mut service| {
-                    service.match_maintenance(&work_command.action_id, &request)
-                });
+            let result = if dry_run {
+                // It borrows the store and never holds the service mutex
+                // while it runs.
+                service
+                    .lock()
+                    .map_err(|_| "Match service lock is poisoned".to_string())
+                    .and_then(|service| {
+                        Ok((
+                            service.match_store_handle()?,
+                            service.match_store_cancel_flag(),
+                        ))
+                    })
+                    .and_then(|(store, cancelled)| {
+                        store.grouping_dry_run(
+                            &request.link_similarities,
+                            request.seed_limit.unwrap_or(20_000) as usize,
+                            &cancelled,
+                        )
+                    })
+            } else {
+                service
+                    .lock()
+                    .map_err(|_| "Match service lock is poisoned".to_string())
+                    .and_then(|mut service| {
+                        service.match_maintenance(&work_command.action_id, &request)
+                    })
+            };
             let _ = tx.send(CompareWorkEvent::MatchMaintenanceReady { command, result });
             repaint.request_repaint();
         });
@@ -10278,6 +10500,13 @@ impl FacialApp {
             self.queued_match_correction_intent.as_deref(),
             &command.action_id,
         ) {
+            // WP-089: a step of a group run that is turned away here was
+            // not applied; the run must hear of it or it waits forever.
+            self.after_match_correction_rejected_for_groups(
+                ctx,
+                &command.action_id,
+                "match_correction_already_queued",
+            );
             self.finish_background_match_intent(
                 command,
                 false,
@@ -10290,6 +10519,11 @@ impl FacialApp {
             if self.queued_match_correction_intent.as_deref() == Some(command.action_id.as_str()) {
                 self.queued_match_correction_intent = None;
             }
+            self.after_match_correction_rejected_for_groups(
+                ctx,
+                &command.action_id,
+                "match_operation_busy",
+            );
             self.finish_background_match_intent(
                 command,
                 false,
@@ -12096,6 +12330,8 @@ impl FacialApp {
                 {
                     self.defer_match_action(|app, ctx| {
                         app.request_match_snapshot(ctx);
+                        // WP-089: the unnamed-group views reload as well.
+                        app.invalidate_match_group_projections();
                     });
                 }
             });
@@ -12193,21 +12429,8 @@ impl FacialApp {
                     ui.label("No suggestions. Match review stays pull-only.");
                 }
             }
-            MatchSubview::Unidentified => {
-                let rows = self
-                    .match_snapshot
-                    .get("unidentified_media")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                ui.heading(format!("Unidentified ({})", rows.len()));
-                for row in rows.iter().take(200) {
-                    ui.label(elide_middle(row.as_str().unwrap_or("?"), 100));
-                }
-                if rows.is_empty() {
-                    ui.label("No unidentified indexed media.");
-                }
-            }
+            // WP-089: unnamed face groups and paged ungrouped media.
+            MatchSubview::Unidentified => self.draw_match_unidentified(ui),
         }
     }
 
@@ -12429,6 +12652,7 @@ impl FacialApp {
         let key = crate::media_thumbs::ThumbKey {
             path: path.to_string(),
             edge: EDGE,
+            crop: None,
         };
         let texture = self
             .thumb_textures
@@ -16918,6 +17142,7 @@ impl FacialApp {
                                     crate::media_thumbs::ThumbKey {
                                         path: path.clone(),
                                         edge: cache_edge,
+                                        crop: None,
                                     },
                                 ),
                                 now,
@@ -17166,6 +17391,7 @@ impl FacialApp {
                     let key = crate::media_thumbs::ThumbKey {
                         path: path.clone(),
                         edge: cache_edge,
+                        crop: None,
                     };
                     if self.thumb_textures.contains(&key) {
                         continue;
@@ -17379,6 +17605,7 @@ impl FacialApp {
         let key = crate::media_thumbs::ThumbKey {
             path: path.to_string(),
             edge: cache_edge,
+            crop: None,
         };
         let is_video = crate::media_explorer::is_video_path(path);
         let failure = self
@@ -18447,7 +18674,12 @@ impl FacialApp {
             ),
             Action::ManualFace => (chosen_person_id, None),
             Action::IgnoreFace | Action::NotAFace | Action::DeleteFaceAnalysis => (None, None),
-            Action::MergePeople | Action::SplitPerson | Action::RemovePerson | Action::Undo => {
+            // WP-089: assign_person is built only by Match -> Unidentified.
+            Action::MergePeople
+            | Action::SplitPerson
+            | Action::RemovePerson
+            | Action::Undo
+            | Action::AssignPerson => {
                 return Err(
                     "This correction is not constructed by the Viewer face panel".to_string(),
                 )
@@ -19323,6 +19555,7 @@ impl FacialApp {
                 edge: crate::media_thumbs::edge_for_display(
                     image_rect.width().max(image_rect.height()),
                 ),
+                crop: None,
             };
             if let Some(texture) = self.thumb_textures.get(&key).cloned() {
                 let fitted = fit_for_compare_frame(
@@ -19405,6 +19638,7 @@ impl FacialApp {
                 edge: crate::media_thumbs::edge_for_display(
                     video_rect.width().max(video_rect.height()),
                 ),
+                crop: None,
             };
             let texture = self.thumb_textures.get(&key).cloned();
             if let Some(texture) = texture {
@@ -24756,6 +24990,10 @@ impl FacialApp {
             )
         });
         let _ = self.thumb_textures.clear();
+        // WP-089: nothing of the previous workspace's unnamed groups stays.
+        // The request counters go on from where they were, so a result that
+        // is still on its way from the previous workspace is never adopted.
+        self.match_groups = self.match_groups.fresh();
         self.materialize_active_media_tab();
     }
 
@@ -25652,6 +25890,7 @@ impl FacialApp {
         let key = crate::media_thumbs::ThumbKey {
             path: path.to_string(),
             edge: PANE_EDGE,
+            crop: None,
         };
         if let Some(texture) = self.thumb_textures.get(&key) {
             let fitted = fit_for_compare_frame(
@@ -28825,6 +29064,9 @@ mod tests {
                 expected_digest: None,
                 confirmation_token: Some("preview-token".to_string()),
                 conflict_policy: None,
+                preset: None,
+                link_similarities: Vec::new(),
+                seed_limit: None,
                 confirmed: true,
             }),
         };
@@ -29843,6 +30085,7 @@ mod tests {
         let key = crate::media_thumbs::ThumbKey {
             path: path.clone(),
             edge: 512,
+            crop: None,
         };
         let started = std::time::Instant::now();
         app.visible_media_metrics
@@ -30386,6 +30629,7 @@ mod tests {
                         person_id,
                         serde_json::json!({"offset":0,"rows":[]}),
                     )),
+                    group_view: None,
                 }),
             })
             .unwrap();
@@ -30699,7 +30943,7 @@ mod tests {
                     message:"Canonical read succeeded".into(), public_result:serde_json::json!({}),
                     terminal_result:serde_json::json!({"media_key":"canonical/selected.jpg", "media_fingerprint":"first-canonical-read", "rows":[], "presentation_applied":false, "presentation_reason":"selected_source_not_bound"}),
                     ui_snapshot:None, settings_snapshot:None, gallery:None,
-                    viewer_snapshot, person_faces_snapshot:None,
+                    viewer_snapshot, person_faces_snapshot:None, group_view:None,
                 }),
             }).unwrap();
             app.handle_compare_events(&ctx);
@@ -31553,6 +31797,7 @@ mod tests {
                     gallery: None,
                     viewer_snapshot: None,
                     person_faces_snapshot: None,
+                    group_view: None,
                 }),
             })
             .unwrap();
@@ -37535,6 +37780,9 @@ impl eframe::App for FacialApp {
         // Paint records Match intents but never starts workers or queries the
         // database. Dispatch only after the egui render traversal returns.
         self.drain_deferred_match_actions(ctx);
+        // WP-089: a confirmed group naming advances here, also while another
+        // tab is shown.
+        self.pump_match_group_run(ctx);
         self.poll_match_video_seek();
         self.sync_match_immersive_hold();
         self.poll_match_hold_reconciliation(ctx);

@@ -38,6 +38,12 @@ fn label_ab_sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// WP-089: frames rendered for the large unnamed-group fixtures, and the
+/// p95 budget of one frame at 60 Hz.
+const GROUP_FRAME_WARMUP: usize = 20;
+const GROUP_FRAME_SAMPLES: usize = 200;
+const GROUP_FRAME_BUDGET_US: u64 = 16_700;
+
 fn label_ab_relative_budget_pass(baseline_us: u64, candidate_us: u64) -> bool {
     u128::from(candidate_us) * 100 <= u128::from(baseline_us) * 110
 }
@@ -572,6 +578,232 @@ pub fn run(config: AppConfig, out_dir: Option<PathBuf>, tabs: &[Tab]) -> Result<
                 false,
             )?;
         }
+        // WP-089: Match -> Unidentified unnamed groups. Synthetic identities
+        // only; every preset is a pure cached projection with no store work.
+        let configured_font_size = app.debug_font_size_pt();
+        for (base, preset, title, size, font_size, required) in [
+            (
+                "match_groups",
+                "groups",
+                "Match unnamed groups",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &[
+                    "Unnamed groups (12)",
+                    "108 grouped faces",
+                    "Grouping is up to date",
+                    "Grouping preset",
+                    "Strict",
+                    "Balanced",
+                    "Regroup all",
+                    "Open group",
+                    "40 faces · 38 media",
+                ][..],
+            ),
+            (
+                "match_groups_empty",
+                "groups_empty",
+                "Match unnamed groups empty state",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &["Unnamed groups (0)", "No unnamed groups yet"][..],
+            ),
+            (
+                "match_groups_running",
+                "groups_running",
+                "Match unnamed groups while grouping runs",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &["Grouping is running in the background", "Open group"][..],
+            ),
+            (
+                "match_groups_waiting",
+                "groups_waiting",
+                "Match unnamed groups while a requested pass waits for a model",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &[
+                    "Grouping waits for an active recognition model",
+                    "Refresh groups",
+                ][..],
+            ),
+            (
+                "match_groups_large",
+                "groups_large",
+                "Match 10,000 unnamed groups first page",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &[
+                    "Unnamed groups (10000)",
+                    "Showing 1–64 of 10000",
+                    "Next groups",
+                ][..],
+            ),
+            (
+                "match_groups_large_end",
+                "groups_large_end",
+                "Match 10,000 unnamed groups first page scrolled to its last group",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                // The 64th group of the page; no other visible group has
+                // these counts.
+                &["Showing 1–64 of 10000", "14 faces · 12 media"][..],
+            ),
+            (
+                "match_groups_large_last",
+                "groups_large_last",
+                "Match 10,000 unnamed groups reachable final page",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &["Showing 9985–10000 of 10000", "Previous groups"][..],
+            ),
+            (
+                "match_group_detail",
+                "group_detail",
+                "Match unnamed group detail",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &[
+                    "Unnamed group · 23 faces · 21 media",
+                    "22 of 23 faces selected",
+                    "Back to groups",
+                    "Who is this?",
+                    "Create person ‘Per’",
+                    "Listed first: people whose confirmed faces are close to this group",
+                    "Person 00003",
+                    "Choose or create a person to name this group",
+                    "Ignore faces…",
+                    "Not a face…",
+                    "Undo last action",
+                    "Similar groups (may be the same person):",
+                    "Faces 1–23 of 23",
+                ][..],
+            ),
+            (
+                "match_group_preview",
+                "group_preview",
+                "Match unnamed group naming preview",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &[
+                    "22 of 23 faces selected",
+                    "Preview: name 22 faces as Person 00003 · 22 media",
+                    "First step: Exact Name rows 22 / 4096",
+                    "affected 1 People / 0 Looks / 22 faces / 22 media",
+                    "Confirm: name 22 faces as Person 00003",
+                    "Cancel preview",
+                    "Faces 1–23 of 23",
+                ][..],
+            ),
+            (
+                "match_group_over_limit",
+                "group_over_limit",
+                "Match unnamed group larger than one confirmation",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &[
+                    "Preview: name 1024 faces as Person 00003 · 1024 media",
+                    "First step: Exact Name rows 40 / 4096",
+                    "Applied in steps of up to 40 faces",
+                    "One confirmation covers 1024 of 4999 selected faces",
+                    "Confirm: name 1024 faces as Person 00003",
+                ][..],
+            ),
+            (
+                "match_group_tracks",
+                "group_tracks",
+                "Match unnamed group naming preview with video tracks",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &[
+                    "Preview: name 40 faces as Person 00003 · 22 media",
+                    "Video tracks included: 2",
+                    "18 of the 40 faces are not shown in this group",
+                    "Faces skipped: 1",
+                    "Video tracks left out: 1",
+                    "Confirm: name 40 faces as Person 00003",
+                ][..],
+            ),
+            (
+                "match_group_running",
+                "group_running",
+                "Match unnamed group naming in progress",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &["Naming: 80 of 400 faces", "Stop", "Undo last action"][..],
+            ),
+            (
+                "match_group_large",
+                "group_large",
+                "Match 5,000-face unnamed group first page",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &[
+                    "Unnamed group · 5000 faces",
+                    "Faces 1–256 of 5000",
+                    "Next faces",
+                ][..],
+            ),
+            (
+                "match_group_compact",
+                "group_detail",
+                "Match unnamed group compact layout",
+                egui::vec2(900.0, 680.0),
+                configured_font_size,
+                &["Unnamed group · 23 faces", "Who is this?", "Ignore faces…"][..],
+            ),
+            (
+                "match_group_high_font",
+                "group_detail",
+                "Match unnamed group high-font layout",
+                egui::vec2(1280.0, 800.0),
+                28.0,
+                &["Unnamed group · 23 faces", "Who is this?", "Back to groups"][..],
+            ),
+            (
+                "match_ungrouped",
+                "ungrouped",
+                "Match ungrouped media first page",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &["Ungrouped media", "Page 1 · 256 media", "Next media"][..],
+            ),
+            (
+                "match_ungrouped_end",
+                "ungrouped_end",
+                "Match ungrouped media first page scrolled to its last row",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &["Page 1 · 256 media", "fixture/ungrouped-00255.jpg"][..],
+            ),
+            (
+                "match_ungrouped_last",
+                "ungrouped_last",
+                "Match ungrouped media reachable final page",
+                egui::vec2(1280.0, 800.0),
+                configured_font_size,
+                &[
+                    "Page 21 · 9 media",
+                    "Previous media",
+                    "fixture/ungrouped-05128.jpg",
+                ][..],
+            ),
+        ] {
+            app.debug_media_set_font_size(&ctx, font_size);
+            capture_match_preset(
+                &mut app,
+                &ctx,
+                &root,
+                &mut index_rows,
+                base,
+                preset,
+                title,
+                size,
+                required,
+                false,
+            )?;
+        }
+        app.debug_media_set_font_size(&ctx, configured_font_size);
         capture_match_preset(
             &mut app,
             &ctx,
@@ -4221,7 +4453,13 @@ fn capture_match_preset(
     }
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, screen_size);
     let mut shapes = Vec::new();
+    // WP-089: the Unidentified views draw face crops, not People covers.
+    let group_preset = preset.starts_with("group") || preset.starts_with("ungrouped");
+    let expects_crops =
+        group_preset && !preset.starts_with("ungrouped") && preset != "groups_empty";
+    let mut crops_loaded = !expects_crops;
     let expects_cover = !settings
+        && !group_preset
         && preset != "empty"
         && !(preset.starts_with("batch_repair") && screen_size.y <= 800.0);
     let mut cover_loaded = !expects_cover;
@@ -4242,7 +4480,10 @@ fn capture_match_preset(
         if expects_cover {
             cover_loaded = app.debug_match_cover_loaded()?;
         }
-        if cover_loaded && pass >= minimum_render_pass {
+        if expects_crops {
+            crops_loaded = app.debug_match_group_crops_loaded()?;
+        }
+        if cover_loaded && crops_loaded && pass >= minimum_render_pass {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -4251,6 +4492,80 @@ fn capture_match_preset(
         return Err(format!(
             "{base}: Match cover thumbnail did not become visible within 1 second"
         ));
+    }
+    if !crops_loaded {
+        return Err(format!(
+            "{base}: Match face crop did not become visible within 1 second"
+        ));
+    }
+    // WP-089 component evidence for the two large fixtures. After the view
+    // has settled, more frames are rendered. The process-wide Match work
+    // counters must not move, which proves that painting starts no database
+    // request, index query, model load or worker, and the time of every
+    // measured frame is kept beside the image. This is render_ui time in
+    // the inspector, not the packaged reference-display benchmark protocol.
+    if matches!(preset, "groups_large" | "group_large") {
+        let counters = || {
+            let snapshot = crate::match_benchmark::runtime_admission_snapshot();
+            [
+                "match_workers",
+                "model_loads",
+                "match_index_queries",
+                "match_database_requests",
+                "match_geometry_preparations",
+            ]
+            .map(|key| snapshot[key].as_u64().unwrap_or(u64::MAX))
+        };
+        let before = counters();
+        let mut samples_us = Vec::with_capacity(GROUP_FRAME_SAMPLES);
+        for frame in 0..GROUP_FRAME_WARMUP + GROUP_FRAME_SAMPLES {
+            let started = std::time::Instant::now();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.render_ui(ctx),
+            );
+            if frame >= GROUP_FRAME_WARMUP {
+                samples_us.push(started.elapsed().as_micros() as u64);
+            }
+        }
+        if counters() != before {
+            return Err(format!(
+                "{base}: rendering started Match database, index, model or worker work"
+            ));
+        }
+        let mut sorted = samples_us.clone();
+        sorted.sort_unstable();
+        // Nearest rank, as in the WP-087 benchmark protocol.
+        let rank = |p: f64| sorted[((p * sorted.len() as f64).ceil() as usize).saturating_sub(1)];
+        let p95_us = rank(0.95);
+        let report = serde_json::json!({
+            "scope": "render_ui_excluding_backend_and_vsync",
+            "evidence_kind": "inspector_component_not_the_packaged_reference_display_protocol",
+            "fixture": preset,
+            "viewport_px": [screen_size.x, screen_size.y],
+            "warmup_frames": GROUP_FRAME_WARMUP,
+            "measured_frames": GROUP_FRAME_SAMPLES,
+            "p50_us": rank(0.50),
+            "p95_us": p95_us,
+            "p99_us": rank(0.99),
+            "max_us": sorted[sorted.len() - 1],
+            "budget_p95_us": GROUP_FRAME_BUDGET_US,
+            "match_work_counters_unchanged": true,
+            "samples_us": samples_us,
+        });
+        std::fs::write(
+            root.join(format!("{base}.frames.json")),
+            serde_json::to_string_pretty(&report).unwrap_or_default(),
+        )
+        .map_err(|error| format!("write {base}.frames.json: {error}"))?;
+        if p95_us > GROUP_FRAME_BUDGET_US {
+            return Err(format!(
+                "{base}: render_ui p95 of {p95_us} us exceeds the {GROUP_FRAME_BUDGET_US} us frame budget"
+            ));
+        }
     }
     let mut rects = Vec::new();
     let mut texts = Vec::new();
@@ -4294,6 +4609,70 @@ fn capture_match_preset(
             &FacialApp::debug_match_cover_path(),
             &cover_bounds,
         )?;
+    }
+    if expects_crops {
+        // Face-crop tiles are textured meshes; the SVG rasterizer cannot
+        // sample textures, so the synthetic fixture image is placed into each
+        // visible tile to keep the PNG reviewable.
+        let crop_bounds = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) => {
+                    let bounds = mesh
+                        .calc_bounds()
+                        .intersect(clipped.clip_rect)
+                        .intersect(screen);
+                    ((40.0..=80.0).contains(&bounds.width())
+                        && (40.0..=80.0).contains(&bounds.height()))
+                    .then_some(bounds)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if crop_bounds.is_empty() {
+            return Err(format!(
+                "{base}: loaded Match face crops produced no visible textured mesh"
+            ));
+        }
+        embed_match_cover_pixels(
+            &root.join(format!("{base}.png")),
+            &FacialApp::debug_match_cover_path(),
+            &crop_bounds,
+        )?;
+    }
+    // One confirmation covers at most the previewed run, never the rest of a
+    // larger group.
+    if preset == "group_over_limit"
+        && texts
+            .iter()
+            .any(|text| text.text.contains("Confirm: name 4999"))
+    {
+        return Err(format!(
+            "{base}: a confirmation claimed more faces than one naming covers"
+        ));
+    }
+    // A preview replaces the choosers, so nothing can change under it and
+    // the faces keep their room.
+    if matches!(
+        preset,
+        "group_preview" | "group_over_limit" | "group_tracks"
+    ) && texts
+        .iter()
+        .any(|text| text.text.contains("Who is this?") && !text.clipped)
+    {
+        return Err(format!(
+            "{base}: the person chooser is shown beside a naming preview"
+        ));
+    }
+    // While a naming is being applied no second confirmation is offered.
+    if preset == "group_running"
+        && texts
+            .iter()
+            .any(|text| text.text.contains("Confirm:") && !text.clipped)
+    {
+        return Err(format!(
+            "{base}: a confirmation was offered while a naming is being applied"
+        ));
     }
     let layout = build_layout_json_at_size(
         if settings { Tab::Media } else { Tab::Match },

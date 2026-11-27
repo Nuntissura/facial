@@ -11,6 +11,7 @@ mod context;
 mod corrections;
 mod database;
 mod exchange;
+mod grouping;
 mod recovery;
 mod search;
 mod video;
@@ -19,6 +20,7 @@ pub use clustering::*;
 pub use context::*;
 pub use corrections::*;
 pub use exchange::*;
+pub use grouping::*;
 pub use recovery::*;
 pub use search::*;
 pub use video::*;
@@ -45,7 +47,16 @@ use std::sync::{
 };
 use surrealdb::types::SurrealValue;
 
-const MATCH_SCHEMA_VERSION: u64 = 22;
+const MATCH_SCHEMA_VERSION: u64 = 23;
+
+/// The schema 22 -> 23 step (WP-089): only new, empty, regenerable grouping
+/// tables. A new store takes the same step right after its base schema.
+fn grouping_schema_step_sql() -> String {
+    format!(
+        "BEGIN TRANSACTION; {} UPDATE match_schema_state:global SET schema_version = 23, updated_at = $updated_at; COMMIT TRANSACTION;",
+        grouping::WP089_GROUPING_SCHEMA_SQL
+    )
+}
 const LEGACY_OPERATION_QUERY_PAGE_LIMIT: usize = 256;
 const LEGACY_DIRECT_MEDIA_KINDS: &[&str] = &[
     "assign_operator_confirmed",
@@ -2058,6 +2069,13 @@ pub struct MatchStore {
     autocomplete_refresh_failures: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     trusted_search_reconcile_failures: Arc<std::sync::atomic::AtomicUsize>,
+    /// WP-089 fault injection: FaceIds the grouping neighbour query drops.
+    #[cfg(test)]
+    grouping_neighbour_omissions: Arc<Mutex<BTreeSet<String>>>,
+    /// WP-089: repeated failures of one grouping seed or of the index probe.
+    /// They outlive a worker run, because the failure that counts is often
+    /// the one that stops the worker.
+    grouping_strikes: Arc<Mutex<grouping::GroupingStrikes>>,
 }
 
 impl MatchStore {
@@ -2084,6 +2102,9 @@ impl MatchStore {
             autocomplete_refresh_failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             trusted_search_reconcile_failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            grouping_neighbour_omissions: Arc::new(Mutex::new(BTreeSet::new())),
+            grouping_strikes: Arc::new(Mutex::new(grouping::GroupingStrikes::default())),
         };
         let startup_scope = me.store.begin_match_transaction()?;
         me.ensure_schema()?;
@@ -3216,6 +3237,19 @@ impl MatchStore {
                         .check().map_err(|error| format!("migrate Match schema v21 to v22: {error}"))?;
                     schema_version = 22;
                 }
+                if schema_version == 22
+                    && engine_version == surreal_store::ENGINE_VERSION
+                    && schema_generation == MATCH_SCHEMA_GENERATION
+                {
+                    // WP-089 adds only new, empty, regenerable grouping tables.
+                    db.query(grouping_schema_step_sql())
+                        .bind(("updated_at", updated_at.clone()))
+                        .await
+                        .map_err(|error| format!("migrate Match schema v22 to v23: {error}"))?
+                        .check()
+                        .map_err(|error| format!("migrate Match schema v22 to v23: {error}"))?;
+                    schema_version = 23;
+                }
                 if schema_version != MATCH_SCHEMA_VERSION
                     || engine_version != surreal_store::ENGINE_VERSION
                     || schema_generation != MATCH_SCHEMA_GENERATION
@@ -3230,6 +3264,11 @@ impl MatchStore {
                 .trim_end()
                 .strip_suffix("COMMIT TRANSACTION;")
                 .ok_or("Match schema transaction terminator missing")?;
+            // A new store is created at schema 22 and then takes the same
+            // step an upgraded store takes (WP-089). The grouping tables get
+            // their own transaction, so the first transaction of a new store
+            // is no longer than it was before them, and each transaction has
+            // its own database deadline.
             db.query(format!(
                 "{} {} {} {} {} COMMIT TRANSACTION;",
                 schema_body,
@@ -3238,14 +3277,20 @@ impl MatchStore {
                 context::WP086_CONTEXT_SCHEMA_SQL,
                 context::MEDIA_CONTEXT_SCHEMA
             ))
-            .bind(("schema_version", MATCH_SCHEMA_VERSION))
+            .bind(("schema_version", MATCH_SCHEMA_VERSION - 1))
             .bind(("engine_version", surreal_store::ENGINE_VERSION))
             .bind(("schema_generation", MATCH_SCHEMA_GENERATION))
-            .bind(("updated_at", updated_at))
+            .bind(("updated_at", updated_at.clone()))
             .await
             .map_err(|error| format!("define Match schema: {error}"))?
             .check()
             .map_err(|error| format!("define Match schema: {error}"))?;
+            db.query(grouping_schema_step_sql())
+                .bind(("updated_at", updated_at))
+                .await
+                .map_err(|error| format!("define Match grouping schema: {error}"))?
+                .check()
+                .map_err(|error| format!("define Match grouping schema: {error}"))?;
             Ok(())
         })
     }
@@ -8821,6 +8866,7 @@ impl MatchStore {
             (caches.projections.len(), caches.last_query_plan.clone())
         };
         let job_diagnostics = self.job_diagnostics()?;
+        let grouping = self.grouping_status()?;
         let active_generation = self
             .list::<ModelGeneration>(GENERATION_TABLE)?
             .into_iter()
@@ -8895,6 +8941,7 @@ impl MatchStore {
                 "miss_policy": "explicit_off_render_warm",
             },
             "jobs": job_diagnostics,
+            "grouping": grouping,
             "active_model_generation": active_generation,
             "privacy": {
                 "embeddings_in_status": false,
