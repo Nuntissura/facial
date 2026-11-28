@@ -257,6 +257,28 @@ embeddings, suggestions, strict-automatic assignments, and cached projections wh
 preserving People, Looks, operator-confirmed evidence, trusted authorization,
 constraints, and operation history.
 
+A still image is analysed in bounded steps of at most two seconds each (WP-089): one
+step reads the image and finds its faces, and each further step embeds at most four
+of those faces, so a group photo never needs more than one step can do. If a step
+still runs over two seconds, only that image is marked failed with
+`safe_unit_timeout`; Match retires that worker, waits for it to exit, starts a fresh
+one and continues with the next image. Three such images in a row stop the job with
+`safe_unit_timeout`, because that points at the machine rather than at one file.
+Images larger than about 11 megapixels (width × height × 24 bytes above 256 MiB) are
+not analysed and are counted as `decode` failures.
+Loading the face models also runs in steps of at most two seconds. If one step runs
+over (the first warm-up run of the face detector did on a busy machine), Match
+retires that worker, waits for it to exit and loads the models again in a fresh one,
+up to three times; the fourth timeout stops the job with `safe_unit_timeout`. A
+database request that finds the shared database queue full (two requests already
+admitted) waits for its turn within its own deadline instead of failing at once. Only
+if the queue stays full past that deadline is it refused with
+`database_owner_queue_bytes_limit`, before anything was sent to the database.
+Opening Match never reads every face or every embedding at once: it rebuilds the
+trusted-search index from the trusted-template members alone and fetches only the
+rows they name. On a large library the embedding table could not be read in one
+step, and Match failed to open with `match_store_initialization_failed`.
+
 If `match_status` returns an incompatible schema marker or initialization error, stop
 Match mutations and preserve the workspace database. Do not delete or rewrite the
 shared store as a repair shortcut. Use the error receipt to diagnose the exact schema
@@ -1321,7 +1343,7 @@ Grouping that an earlier session left unfinished continues only when you open **
 - It never trains automatic recognition and never makes a face a trusted reference.
 - It never merges two groups and never moves a face from one group to another.
 - It does not group faces that are small (shorter side under 112 pixels in the original), of low quality, ignored, marked not a face, or rejected for a person, and it does not group a video face until that video's analysis has finished. Those faces appear neither in a group nor under **Ungrouped media**.
-- It does not promise an error rate. The thresholds are provisional until the calibration dry run on your own library has been done.
+- It does not promise an error rate. Strict's link similarity of 0.60 was confirmed with a read-only calibration run on a real library; that run shows how often groups come close to each other, not how often a group is wrong.
 - **Undo** does not put faces back into the group they came from. They return to the pool without a person, and the next pass groups them again, maybe differently.
 - One confirmation covers at most 1,024 faces; a larger group needs another preview.
 - Only the eight best-matching groups are compared for each face, and a group that already holds more than 256 faces from one file takes no more from that file.
@@ -1424,11 +1446,19 @@ Each step is one action and what you should see after it. Stop at the first step
 
 **K. Change the preset and regroup**
 
-1. Under **Grouping preset** choose **Strict** (default) or **Balanced**. Strict makes more, smaller groups with fewer wrong faces; Balanced makes fewer, larger groups that need more checking. There are no thresholds to type.
+1. Under **Grouping preset** choose **Strict** (default) or **Balanced**. Strict makes more, smaller groups with fewer wrong faces; Balanced makes fewer, larger groups that need more checking. The exact value can also be set with a slider in Settings (see L).
 2. The line says the preset takes effect only after a confirmed regroup.
 3. Choose **Regroup all…**, read the question, and choose **Confirm regroup**, or **Cancel**.
 4. People you named are not changed. The old groups go when the regroup pass starts, not at the moment you confirm; while Match is paused they stay visible.
 5. **Rebuild match analysis** and **Clear all Match data** return the preset to Strict.
+
+**L. Set the link similarity in Settings**
+
+1. Open **Settings → Match**. Under **Match processing**, the **Grouping link similarity** row shows the value used now, marked **(default)** for Strict's 0.60, **(custom)** for a value set here, or **(Balanced preset)** for 0.50 chosen as a preset. Hover over the slider for a short explanation.
+2. Drag the **link similarity** slider between 0.50 and 0.70; it moves in steps of 0.01. Higher groups fewer faces and mixes different people less often; lower groups more faces. A calibration run on a real library confirmed 0.60 as the default.
+3. **Reset to default (0.60)** moves the slider back to the default. **Keep current** drops a value you have not applied.
+4. A new value takes effect only after a regroup. The line below the slider shows the value still in force; choose **Apply and regroup…**, read the question, and choose **Confirm regroup**, or **Cancel**. People you named are not changed, and the old groups go when the regroup pass starts.
+5. While a custom value is in force, **Unidentified** says so under **Grouping preset**. Choosing **Strict** or **Balanced** there and regrouping replaces it, and so do **Rebuild match analysis** and **Clear all Match data**.
 
 ### Microsteps for models (LLM agents)
 
@@ -1541,7 +1571,7 @@ facial-cli match_intent --action group_request --id GROUP_ID --name not_a_face
 
 `open_group` returns one `rows` entry per face with `face_id`, `face_revision`, `media_key`, `media_fingerprint` and `track_id`, which is the video track of a video face and `null` for a photo. To inspect the media behind one face, the model equivalent of the right-click is `facial-cli match_intent --action open_media_faces --id MEDIA_KEY`.
 
-`match_status` reports `grouping`: `phase` (`idle`, `reset`, `prune`, `probe`, `seed`), `pending`, group and face counts, `progress.scanned_rows` beside `progress.rows_scanned_by_previous_pass`, the policy version and preset, and `index_probe`, and `model_ready`. Wait for `pending: false` before treating the group list as settled. While Facial is running it owns the store, and `match_status` cannot open it; the terminal receipt of `open_groups` then carries the same block as `result.grouping`, next to `result.pending` and `result.model_ready`. There it also has `worker`: `active` says whether the grouping worker runs now, and `last_failure_code` is set when the worker last stopped on an error.
+`match_status` reports `grouping`: `phase` (`idle`, `reset`, `prune`, `probe`, `seed`), `pending`, group and face counts, `progress.scanned_rows` beside `progress.rows_scanned_by_previous_pass`, the policy version and preset, `link_similarity_hundredths` (the value in force, in hundredths) and `custom_link_similarity`, and `index_probe`, and `model_ready`. Wait for `pending: false` before treating the group list as settled. While Facial is running it owns the store, and `match_status` cannot open it; the terminal receipt of `open_groups` then carries the same block as `result.grouping`, next to `result.pending` and `result.model_ready`. There it also has `worker`: `active` says whether the grouping worker runs now, and `last_failure_code` is set when the worker last stopped on an error.
 
 `assign_person` accepts only faces without a person. It takes `target_person_id` and no `person_id`, and its apply needs `confirmed: true` also for one face. A face that already has a person, is ignored, or was rejected for the target person fails the preview of a request built by hand; nothing is replaced. A video face is accepted only when tracking of that video has finished and no face of its track has another person. Part of a track is accepted, so that a long track can be named over several steps. A request built by hand with more faces than fit one stored operation previews as within the row limit and is then refused at apply; `group_request` sizes every step so that this cannot happen.
 
@@ -1549,10 +1579,11 @@ Regroup and the read-only calibration dry run are `match_maintenance` commands f
 
 ```json
 {"action_id":"regroup-1","kind":"match_maintenance","action":"regroup_unnamed","preset":"strict","confirmed":true}
+{"action_id":"regroup-2","kind":"match_maintenance","action":"regroup_unnamed","preset":"strict","link_similarity":0.62,"confirmed":true}
 {"action_id":"dry-run-1","kind":"match_maintenance","action":"grouping_dry_run","link_similarities":[0.5,0.55,0.6,0.65],"seed_limit":20000}
 ```
 
-The receipt of `regroup_unnamed` carries `rows_to_remove`: the groups, grouped faces, similar-group links and deferred faces that the regroup pass removes before it groups again. Nothing is removed by the command itself.
+`link_similarity` is the Settings slider value: 0.50 to 0.70 in steps of 0.01, applied on top of the preset; the preset's own value, or a preset without `link_similarity`, clears a custom value. The receipt of `regroup_unnamed` carries `link_similarity_hundredths`, `custom_link_similarity` and `rows_to_remove`: the groups, grouped faces, similar-group links and deferred faces that the regroup pass removes before it groups again. Nothing is removed by the command itself.
 
 When no GUI is running, the dry run can be dispatched directly. The short form compares link similarity 0.50, 0.55, 0.60 and 0.65 over the first 20,000 eligible faces; `--threshold X` runs one value; the JSON form sets any list and a larger `seed_limit`:
 

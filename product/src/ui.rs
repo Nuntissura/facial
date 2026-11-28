@@ -1972,6 +1972,11 @@ pub struct FacialApp {
     match_gallery_inventory_inflight: HashMap<String, u64>,
     match_gallery_inventory_generation: u64,
     match_settings_offset: usize,
+    /// Pending value of the Match settings link similarity slider, in
+    /// hundredths; none follows the value in force (WP-089).
+    match_grouping_slider: Option<u32>,
+    /// The slider's confirmed-regroup question is open.
+    match_grouping_confirm: bool,
     /// Match draw methods only enqueue lightweight intents here. The update
     /// lifecycle drains them after rendering, keeping thread/DB work out of
     /// immediate-mode paint paths.
@@ -2179,6 +2184,15 @@ impl FacialApp {
                 "desired_mode": if preset == "paused" { "operator_paused" } else { "running" },
                 "holds": if preset == "indexing" { vec!["viewer_playback"] } else { Vec::<&str>::new() },
             },
+            "grouping": {
+                "preset": "strict",
+                "link_similarity_hundredths": if preset == "settings_grouping_custom" { 62 } else { 60 },
+                "custom": preset == "settings_grouping_custom",
+                "default_hundredths": 60,
+                "minimum_hundredths": 50,
+                "maximum_hundredths": 70,
+                "pending": false,
+            },
             "roots": self.match_snapshot["roots"].clone(),
             "jobs": self.match_snapshot["status"]["jobs"].clone(),
             "failed_assets": self.match_snapshot["failed_assets"].clone(),
@@ -2191,6 +2205,14 @@ impl FacialApp {
                 "total_failures": failed,
             },
         });
+        // WP-089: the link similarity slider, at rest or with a pending
+        // value whose confirmed-regroup question is open.
+        self.match_grouping_slider = matches!(
+            preset,
+            "settings_grouping_confirm" | "settings_grouping_pending"
+        )
+        .then_some(55);
+        self.match_grouping_confirm = preset == "settings_grouping_confirm";
         if matches!(
             preset,
             "batch_repair"
@@ -2989,6 +3011,8 @@ impl FacialApp {
             match_gallery_inventory_inflight: HashMap::new(),
             match_gallery_inventory_generation: 0,
             match_settings_offset: 0,
+            match_grouping_slider: None,
+            match_grouping_confirm: false,
             deferred_match_actions: Vec::new(),
             match_message: "Match has not been opened".to_string(),
             match_selected_person: None,
@@ -21512,7 +21536,9 @@ impl FacialApp {
 
     fn draw_match_settings(&mut self, ui: &mut egui::Ui) {
         theme::kicker(ui, "Match processing");
-        ui.label("Indexing is opt-in. Models and thresholds stay in diagnostics.");
+        ui.label(
+            "Indexing is opt-in. Models stay in diagnostics; grouping strictness is set below.",
+        );
         if self.match_settings_snapshot.is_null() && !self.match_snapshot_loading {
             self.defer_match_action(|app, ctx| {
                 app.request_match_settings_snapshot(ctx);
@@ -21591,6 +21617,7 @@ impl FacialApp {
                     .join(", ")
             ));
         }
+        self.draw_match_grouping_similarity(ui);
         let page = self
             .match_settings_snapshot
             .get("page")
@@ -29072,6 +29099,7 @@ mod tests {
                 confirmation_token: Some("preview-token".to_string()),
                 conflict_policy: None,
                 preset: None,
+                link_similarity: None,
                 link_similarities: Vec::new(),
                 seed_limit: None,
                 confirmed: true,

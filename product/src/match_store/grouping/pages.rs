@@ -281,24 +281,18 @@ impl MatchStore {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let mut sources: HashMap<String, Option<String>> = HashMap::new();
-        for chunk in media_keys.chunks(LOOKUP_CHUNK_STATEMENTS) {
-            let mut batch = LookupBatch::default();
-            for media_key in chunk {
-                let name = batch.bind(media_key.as_str());
-                batch.rows(format!("SELECT * OMIT id FROM {JOB_ASSET_TABLE} WITH INDEX match_job_asset_media WHERE media_key = ${name} ORDER BY updated_at DESC, asset_id ASC LIMIT 1;"));
-            }
-            let results = self.run_lookup_batch_unlocked(batch)?;
-            for (media_key, rows) in chunk.iter().zip(&results) {
-                sources.insert(
+        let mut current = self.current_job_assets_unlocked(&media_keys)?;
+        let sources: HashMap<String, Option<String>> = media_keys
+            .iter()
+            .map(|media_key| {
+                (
                     media_key.clone(),
-                    decode_rows::<JobAsset>(rows)?
-                        .into_iter()
-                        .next()
+                    current
+                        .remove(media_key)
                         .and_then(|asset| asset.source_path),
-                );
-            }
-        }
+                )
+            })
+            .collect();
         // A video face is cut from the frame its observation names. A row
         // that fails validation or belongs to other media yields no frame.
         let video_faces = faces
@@ -1066,7 +1060,10 @@ impl MatchStore {
             }
             (cluster, vectors)
         };
-        let policy = GroupingPolicy::for_preset(GroupingPreset::parse(&cluster.preset)?);
+        let policy = GroupingPolicy::with_link_similarity(
+            GroupingPreset::parse(&cluster.preset)?,
+            cluster.link_similarity_hundredths,
+        )?;
         let mut best: HashMap<String, f32> = HashMap::new();
         for vector in vectors.iter().take(policy.exemplars_per_group) {
             let _guard = self.database_read_guard("Match unnamed group lock is poisoned")?;
@@ -1193,7 +1190,8 @@ impl MatchStore {
     }
 
     /// Redacted grouping state for `match_status`: counts, progress, policy
-    /// and the index check. No name, media key, crop, vector or similarity.
+    /// and the index check. No name, media key, crop, vector or face
+    /// similarity; the link similarity in force is a setting (WP-089).
     pub(in crate::match_store) fn grouping_status(&self) -> Result<Value, String> {
         let _guard = self.database_read_guard("Match grouping status lock is poisoned")?;
         let state = self.grouping_state_unlocked()?;
@@ -1202,6 +1200,8 @@ impl MatchStore {
         Ok(json!({
             "policy_version": state.policy_version,
             "preset": state.preset,
+            "link_similarity_hundredths": state.effective_link_similarity_hundredths()?,
+            "custom_link_similarity": state.link_similarity_hundredths.is_some(),
             "model_ready": active.is_some(),
             "bound_to_active_model_generation": bound,
             "phase": state.phase,

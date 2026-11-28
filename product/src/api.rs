@@ -392,9 +392,15 @@ pub struct MatchMaintenanceRequest {
     #[serde(default)]
     pub conflict_policy: Option<String>,
     /// Named unnamed-grouping preset (`strict` | `balanced`), accepted only
-    /// by `regroup_unnamed`. Raw thresholds are never operator input.
+    /// by `regroup_unnamed`.
     #[serde(default)]
     pub preset: Option<String>,
+    /// Custom link similarity from the Match settings slider, accepted only
+    /// by `regroup_unnamed`: 0.50..=0.70 in steps of 0.01 (WP-089). With a
+    /// preset it applies on top of that preset; the preset's own value
+    /// clears any custom value.
+    #[serde(default)]
+    pub link_similarity: Option<f32>,
     /// Link similarities for `grouping_dry_run` only (1..=6 values in 0..=1).
     #[serde(default)]
     pub link_similarities: Vec<f32>,
@@ -3343,6 +3349,17 @@ fn validate_match_maintenance(request: &MatchMaintenanceRequest) -> Result<(), S
     {
         return Err("regroup_unnamed preset must be strict or balanced".to_string());
     }
+    if request.link_similarity.is_some() && request.action != Action::RegroupUnnamed {
+        return Err("link_similarity is accepted only by regroup_unnamed".to_string());
+    }
+    if request
+        .link_similarity
+        .is_some_and(|value| crate::match_store::link_similarity_hundredths(value).is_none())
+    {
+        return Err(
+            "regroup_unnamed link_similarity must be 0.50 to 0.70 in steps of 0.01".to_string(),
+        );
+    }
     let dry_run = request.action == Action::GroupingDryRun;
     if !dry_run && (!request.link_similarities.is_empty() || request.seed_limit.is_some()) {
         return Err(
@@ -5131,6 +5148,7 @@ mod tests {
             confirmation_token: Some("preview-token".to_string()),
             conflict_policy: None,
             preset: None,
+            link_similarity: None,
             link_similarities: Vec::new(),
             seed_limit: None,
             confirmed: true,
@@ -5991,6 +6009,7 @@ mod tests {
             confirmation_token: None,
             conflict_policy: None,
             preset: None,
+            link_similarity: None,
             link_similarities: Vec::new(),
             seed_limit: None,
             confirmed: false,
@@ -6011,6 +6030,18 @@ mod tests {
         regroup.preset = None;
         regroup.link_similarities = vec![0.5];
         assert!(validate_match_maintenance(&regroup).is_err());
+        regroup.link_similarities = Vec::new();
+        // WP-089: one custom link similarity from the Match settings slider,
+        // 0.50 to 0.70 on a 0.01 step.
+        for value in [0.50, 0.62, 0.70] {
+            regroup.link_similarity = Some(value);
+            assert_eq!(validate_match_maintenance(&regroup), Ok(()));
+        }
+        for value in [0.49, 0.71, 0.625, f32::NAN] {
+            regroup.link_similarity = Some(value);
+            assert!(validate_match_maintenance(&regroup).is_err());
+        }
+        regroup.link_similarity = None;
 
         // The dry run is read-only: bounded inputs and no confirmation.
         let mut dry_run = request(Action::GroupingDryRun);
@@ -6032,6 +6063,9 @@ mod tests {
         dry_run.preset = Some("strict".to_string());
         assert!(validate_match_maintenance(&dry_run).is_err());
         dry_run.preset = None;
+        dry_run.link_similarity = Some(0.6);
+        assert!(validate_match_maintenance(&dry_run).is_err());
+        dry_run.link_similarity = None;
         dry_run.confirmed = true;
         assert!(validate_match_maintenance(&dry_run).is_err());
     }
@@ -7165,6 +7199,7 @@ mod tests {
             confirmation_token: None,
             conflict_policy: None,
             preset: None,
+            link_similarity: None,
             link_similarities: Vec::new(),
             seed_limit: None,
             confirmed: false,

@@ -445,13 +445,18 @@ impl Query {
             return Err("safe_unit_timeout: database deadline before encoding".into());
         }
         let owner = &self.db.owner;
-        // Reserve before serializing: queued requests cannot allocate their
-        // maximum frames first and only then discover a saturated byte budget.
-        let _admission = Admission::new(owner, !self.background, protocol::MAX_FRAME)?;
         let execution_deadline = self
             .deadline
             .checked_sub(Duration::from_millis(100))
             .unwrap_or(self.deadline);
+        // Reserve before serializing: queued requests cannot allocate their
+        // maximum frames first and only then discover a saturated byte budget.
+        let _admission = Admission::wait(
+            owner,
+            !self.background,
+            protocol::MAX_FRAME,
+            execution_deadline,
+        )?;
         let operation_id = uuid::Uuid::new_v4().simple().to_string();
         let bindings = self.bindings?;
         let digest = protocol::digest_until(&(&self.sql, &bindings), Some(execution_deadline))?;
@@ -602,6 +607,29 @@ impl<'a> Admission<'a> {
             foreground,
             bytes,
         })
+    }
+    /// WP-089: a full queue refuses before anything is dispatched, so the
+    /// request waits for its turn until its own deadline instead of failing
+    /// at once; only then is the refusal returned unchanged.
+    fn wait(
+        owner: &'a Owner,
+        foreground: bool,
+        bytes: usize,
+        deadline: Instant,
+    ) -> Result<Self, String> {
+        loop {
+            match Self::new(owner, foreground, bytes) {
+                Err(error)
+                    if error.starts_with("database_owner_queue") && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(
+                        Duration::from_millis(1)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                admitted => return admitted,
+            }
+        }
     }
 }
 impl Drop for Admission<'_> {

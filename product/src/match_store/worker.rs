@@ -239,6 +239,44 @@ impl MatchStore {
             &[],
         )
     }
+    /// Record a worker that one asset's unit timeout retired (WP-089). Unlike
+    /// `record_worker_quarantine` the job is not failed: the asset alone is
+    /// recorded failed, and the job continues on a replacement worker once
+    /// this row is confirmed dead.
+    pub fn record_worker_retirement(
+        &self,
+        job_id: &str,
+        worker_id: &str,
+        model_generation: &str,
+        message: &str,
+        confirmed_dead: bool,
+    ) -> Result<(), String> {
+        let _database_unit = self.begin_database_unit()?;
+        validate_text("worker ID", worker_id)?;
+        validate_text("worker failure", message)?;
+        let _guard = self.mutation_write_guard("worker retirement")?;
+        let job: IndexJob = self.require_unlocked(JOB_TABLE, job_id, "IndexJob")?;
+        if job.model_generation != model_generation {
+            return Err("worker generation mismatch".into());
+        }
+        let row = WorkerQuarantine {
+            worker_id: worker_id.into(),
+            job_id: job_id.into(),
+            model_generation: model_generation.into(),
+            code: "safe_unit_timeout".into(),
+            message: message.into(),
+            confirmed_dead,
+            created_at: now(),
+        };
+        self.transactional_upserts_deletes_unlocked(
+            &[(
+                QUARANTINE,
+                worker_id,
+                serde_json::to_value(row).map_err(|e| e.to_string())?,
+            )],
+            &[],
+        )
+    }
     pub fn acknowledge_worker_exit(&self, worker_id: &str) -> Result<(), String> {
         let _database_unit = self.begin_database_unit()?;
         let _guard = self.mutation_write_guard("worker exit confirmation")?;

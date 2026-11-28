@@ -687,14 +687,24 @@ impl FacialService {
     pub fn match_regroup_unnamed(
         &self,
         preset: Option<&str>,
+        link_similarity: Option<f32>,
         confirmed: bool,
     ) -> Result<serde_json::Value, String> {
         if !confirmed {
             return Err("regroup_unnamed requires confirmed: true".to_string());
         }
         let preset = preset.map(GroupingPreset::parse).transpose()?;
+        // WP-089: the Match settings slider value, checked here as well.
+        let hundredths = link_similarity
+            .map(|value| {
+                crate::match_store::link_similarity_hundredths(value).ok_or_else(|| {
+                    "regroup_unnamed link_similarity must be 0.50 to 0.70 in steps of 0.01"
+                        .to_string()
+                })
+            })
+            .transpose()?;
         let store = self.ready_match_store()?;
-        let receipt = store.regroup_unnamed(preset)?;
+        let receipt = store.regroup_unnamed(preset, hundredths)?;
         // A confirmed regroup is a trigger of this session.
         arm_match_grouping(&self.match_store);
         let _ = ensure_match_grouping_worker(&self.match_store, store);
@@ -1039,7 +1049,10 @@ mod tests {
         // A confirmed regroup on a store that has no recognition model yet:
         // the request is kept, no worker runs, and the page says why.
         let acquired = acquisitions(&bench);
-        bench.service.match_regroup_unnamed(None, true).unwrap();
+        bench
+            .service
+            .match_regroup_unnamed(None, None, true)
+            .unwrap();
         assert!(bench.store.grouping_pending().unwrap());
         assert!(!worker_active(&bench));
         let page = bench.service.match_unnamed_groups(0, 50).unwrap();
@@ -1198,22 +1211,43 @@ mod tests {
 
         let error = bench
             .service
-            .match_regroup_unnamed(None, false)
+            .match_regroup_unnamed(None, None, false)
             .unwrap_err();
         assert!(error.contains("confirmed: true"), "{error}");
         let error = bench
             .service
-            .match_regroup_unnamed(Some("loose"), true)
+            .match_regroup_unnamed(Some("loose"), None, true)
             .unwrap_err();
         assert!(error.contains("unknown unnamed grouping preset"), "{error}");
+        // WP-089: the Match settings slider value is bounded here as well.
+        let error = bench
+            .service
+            .match_regroup_unnamed(Some("strict"), Some(0.705), true)
+            .unwrap_err();
+        assert!(error.contains("0.50 to 0.70"), "{error}");
         assert!(!worker_active(&bench));
         assert_eq!(grouping(&bench), before);
 
+        let custom = bench
+            .service
+            .match_regroup_unnamed(Some("strict"), Some(0.63), true)
+            .unwrap();
+        assert_eq!(custom["link_similarity_hundredths"], 63);
+        assert_eq!(custom["custom_link_similarity"], true);
+        wait_until_grouped(&bench);
+        let status = bench.service.match_unnamed_grouping_status().unwrap();
+        assert_eq!(status["custom_link_similarity"], true);
+        assert_eq!(status["link_similarity_hundredths"], 63);
+
+        // Reset to the default regroups with plain Strict.
         bench
             .service
-            .match_regroup_unnamed(Some("strict"), true)
+            .match_regroup_unnamed(Some("strict"), Some(0.60), true)
             .unwrap();
         wait_until_grouped(&bench);
+        let status = bench.service.match_unnamed_grouping_status().unwrap();
+        assert_eq!(status["custom_link_similarity"], false);
+        assert_eq!(status["link_similarity_hundredths"], 60);
         assert_eq!(groups(&bench), grouped);
         assert_leases_returned(&bench);
         close(bench);

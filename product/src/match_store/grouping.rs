@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 mod pages;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unit_timing_tests;
 pub use pages::*;
 
 pub(super) const MACHINE_CLUSTER_TABLE: &str = "match_machine_cluster";
@@ -47,6 +49,10 @@ const TRACK_CACHE_LIMIT: usize = 8192;
 const TRACK_WARMUP: &str = "grouping_track_warmup";
 const CANDIDATE_GROUP_LIMIT: usize = 8;
 const SCENE_ROW_LIMIT: usize = 256;
+/// Job-asset rows of one media key that the forward current-source read
+/// takes. A media key gets one row per index job that saw it; a key with at
+/// least this many rows is read with the ordered query instead.
+const SOURCE_ROW_LIMIT: usize = 32;
 const LOOKUP_CHUNK_STATEMENTS: usize = 240;
 const PROBE_SUBSET: usize = 256;
 const PROBE_QUERIES: usize = 4;
@@ -60,6 +66,42 @@ const REASON_BELOW_FLOOR: &str = "below_floor";
 /// It is not recorded: the face is evaluated again by every pass until its
 /// track has closed, without using up its retries.
 const REASON_TRACK_OPEN: &str = "video_track_open";
+
+/// Bounds, in hundredths, of the link similarity the operator may set in
+/// Match settings (WP-089). The calibration dry run measured 0.50 to 0.65.
+pub const LINK_SIMILARITY_MIN_HUNDREDTHS: u32 = 50;
+pub const LINK_SIMILARITY_MAX_HUNDREDTHS: u32 = 70;
+
+/// Schema 23 -> 24 (WP-089): the optional custom link similarity on the
+/// grouping state and on every group row; absent means the preset's value.
+pub(super) const WP089_GROUPING_POLICY_SCHEMA_SQL: &str = r#"
+DEFINE FIELD OVERWRITE link_similarity_hundredths ON TABLE match_grouping_state TYPE option<int>;
+DEFINE FIELD OVERWRITE link_similarity_hundredths ON TABLE match_machine_cluster TYPE option<int>;
+"#;
+
+/// A link similarity the operator may set, as hundredths: finite, on a
+/// 0.01 step, and within the slider bounds.
+pub fn link_similarity_hundredths(value: f32) -> Option<u32> {
+    if !value.is_finite() {
+        return None;
+    }
+    let scaled = f64::from(value) * 100.0;
+    let rounded = scaled.round();
+    ((scaled - rounded).abs() <= 1e-3
+        && (f64::from(LINK_SIMILARITY_MIN_HUNDREDTHS)..=f64::from(LINK_SIMILARITY_MAX_HUNDREDTHS))
+            .contains(&rounded))
+    .then_some(rounded as u32)
+}
+
+fn validate_link_similarity_hundredths(value: u32) -> Result<(), String> {
+    if (LINK_SIMILARITY_MIN_HUNDREDTHS..=LINK_SIMILARITY_MAX_HUNDREDTHS).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!(
+            "link similarity must be between {LINK_SIMILARITY_MIN_HUNDREDTHS} and {LINK_SIMILARITY_MAX_HUNDREDTHS} hundredths"
+        ))
+    }
+}
 
 /// Parent integration: appended to the fresh schema and executed by the
 /// schema v22 to v23 migration.
@@ -175,10 +217,20 @@ impl GroupingPreset {
             other => Err(format!("unknown unnamed grouping preset {other}")),
         }
     }
+
+    /// The preset's own link similarity, in hundredths.
+    pub fn link_similarity_hundredths(self) -> u32 {
+        match self {
+            Self::Strict => 60,
+            Self::Balanced => 50,
+        }
+    }
 }
 
-/// Versioned grouping policy. The operator selects a preset by name; the
-/// values are provisional until the calibration dry run fixes them.
+/// Versioned grouping policy. The operator selects a preset by name. These
+/// are the values of the WP-089 calibration dry run on the operator library
+/// (governance/validation/wp-089-grouping-calibration-v1.yaml), from which
+/// the operator confirmed Strict at 0.60.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct GroupingPolicy {
     pub version: &'static str,
@@ -208,6 +260,20 @@ impl GroupingPolicy {
             exemplars_per_group: 16,
             deferred_retry_limit: 3,
         }
+    }
+
+    /// The preset's policy, with the operator's custom link similarity from
+    /// Match settings when one is set (WP-089).
+    pub fn with_link_similarity(
+        preset: GroupingPreset,
+        custom_hundredths: Option<u32>,
+    ) -> Result<Self, String> {
+        let mut policy = Self::for_preset(preset);
+        if let Some(value) = custom_hundredths {
+            validate_link_similarity_hundredths(value)?;
+            policy.link_similarity = value as f32 / 100.0;
+        }
+        Ok(policy)
     }
 
     pub fn digest(&self) -> String {
@@ -510,6 +576,10 @@ pub struct MachineCluster {
     pub policy_version: String,
     pub preset: String,
     pub policy_digest: String,
+    /// The custom link similarity the group was formed with, in hundredths;
+    /// absent for the preset's own value (WP-089).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_similarity_hundredths: Option<u32>,
     pub model_generation: String,
     pub founding_face_id: String,
     pub cover_face_id: String,
@@ -615,6 +685,10 @@ pub struct GroupingState {
     pub policy_version: String,
     pub preset: String,
     pub policy_digest: String,
+    /// Custom link similarity in hundredths, set with the Match settings
+    /// slider; absent means the preset's own value (WP-089).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_similarity_hundredths: Option<u32>,
     pub model_generation: String,
     pub reset_generation: u64,
     pub requested_epoch: u64,
@@ -679,6 +753,7 @@ impl GroupingState {
             policy_version: policy.version.to_string(),
             preset: preset.as_str().to_string(),
             policy_digest: policy.digest(),
+            link_similarity_hundredths: None,
             model_generation: String::new(),
             reset_generation: 0,
             requested_epoch: 0,
@@ -711,9 +786,17 @@ impl GroupingState {
     }
 
     pub(crate) fn policy(&self) -> Result<GroupingPolicy, String> {
-        Ok(GroupingPolicy::for_preset(GroupingPreset::parse(
-            &self.preset,
-        )?))
+        GroupingPolicy::with_link_similarity(
+            GroupingPreset::parse(&self.preset)?,
+            self.link_similarity_hundredths,
+        )
+    }
+
+    /// The link similarity in force, in hundredths.
+    pub(crate) fn effective_link_similarity_hundredths(&self) -> Result<u32, String> {
+        Ok(self
+            .link_similarity_hundredths
+            .unwrap_or(GroupingPreset::parse(&self.preset)?.link_similarity_hundredths()))
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -930,6 +1013,17 @@ impl LookupBatch {
     }
 }
 
+/// `left` comes before `right` in `CANONICAL_JOB_ASSET_TIE_BREAK` order:
+/// the newer `updated_at` first, then the smaller `asset_id`, both text
+/// compared by bytes as the database orders them.
+fn canonical_job_asset_first(left: &JobAsset, right: &JobAsset) -> bool {
+    match left.updated_at.cmp(&right.updated_at) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => left.asset_id < right.asset_id,
+    }
+}
+
 fn decode<T: DeserializeOwned>(value: &Value) -> Result<Option<T>, String> {
     if value.is_null() {
         return Ok(None);
@@ -1085,12 +1179,27 @@ impl MatchStore {
     /// whole-table delete here could outlast the database deadline on a
     /// large library. Operator truth is untouched because no group table
     /// holds any.
-    pub fn regroup_unnamed(&self, preset: Option<GroupingPreset>) -> Result<Value, String> {
+    /// A chosen preset alone clears a custom link similarity; a custom value
+    /// equal to the preset's own is stored as no custom value (WP-089).
+    pub fn regroup_unnamed(
+        &self,
+        preset: Option<GroupingPreset>,
+        link_similarity_hundredths: Option<u32>,
+    ) -> Result<Value, String> {
+        if let Some(value) = link_similarity_hundredths {
+            validate_link_similarity_hundredths(value)?;
+        }
         let _guard = self.mutation_write_guard("Match regroup")?;
         let mut state = self.grouping_state_unlocked()?;
-        let preset = preset.unwrap_or(GroupingPreset::parse(&state.preset)?);
-        let policy = GroupingPolicy::for_preset(preset);
-        state.preset = preset.as_str().to_string();
+        let chosen = preset.unwrap_or(GroupingPreset::parse(&state.preset)?);
+        let custom = match (preset, link_similarity_hundredths) {
+            (_, Some(value)) => (value != chosen.link_similarity_hundredths()).then_some(value),
+            (Some(_), None) => None,
+            (None, None) => state.link_similarity_hundredths,
+        };
+        state.preset = chosen.as_str().to_string();
+        state.link_similarity_hundredths = custom;
+        let policy = state.policy()?;
         state.policy_version = policy.version.to_string();
         state.policy_digest = policy.digest();
         state.model_generation = String::new();
@@ -1107,10 +1216,29 @@ impl MatchStore {
         Ok(json!({
             "action": "regroup_unnamed",
             "preset": state.preset,
+            "link_similarity_hundredths": state.effective_link_similarity_hundredths()?,
+            "custom_link_similarity": state.link_similarity_hundredths.is_some(),
             "policy_version": state.policy_version,
             "removal": "in_bounded_pages_at_the_start_of_the_next_pass",
             "rows_to_remove": state.counts_json(),
             "requested_epoch": state.requested_epoch,
+        }))
+    }
+
+    /// The link similarity setting of Match settings (WP-089): the value in
+    /// force, whether it is custom, the default, and the slider bounds, all
+    /// in hundredths. A setting, not a face similarity.
+    pub fn grouping_link_similarity_setting(&self) -> Result<Value, String> {
+        let _guard = self.database_read_guard("Match grouping setting lock is poisoned")?;
+        let state = self.grouping_state_unlocked()?;
+        Ok(json!({
+            "preset": state.preset,
+            "link_similarity_hundredths": state.effective_link_similarity_hundredths()?,
+            "custom": state.link_similarity_hundredths.is_some(),
+            "default_hundredths": GroupingPreset::Strict.link_similarity_hundredths(),
+            "minimum_hundredths": LINK_SIMILARITY_MIN_HUNDREDTHS,
+            "maximum_hundredths": LINK_SIMILARITY_MAX_HUNDREDTHS,
+            "pending": state.pending(),
         }))
     }
 
@@ -1709,7 +1837,10 @@ impl MatchStore {
             .filter(|(face_id, _)| !gone_ids.contains(face_id.as_str()))
             .map(|(face_id, family_id)| (face_id.clone(), family_id.clone()))
             .collect::<Vec<_>>();
-        let policy = GroupingPolicy::for_preset(GroupingPreset::parse(&cluster.preset)?);
+        let policy = GroupingPolicy::with_link_similarity(
+            GroupingPreset::parse(&cluster.preset)?,
+            cluster.link_similarity_hundredths,
+        )?;
         let exemplar_families = |exemplars: &[(String, String)]| {
             exemplars
                 .iter()
@@ -1837,6 +1968,65 @@ impl MatchStore {
 
     /// Batched equivalent of the explicit unnamed-review eligibility adapter
     /// plus the face-size floor and the scene identity used for exclusion.
+    /// The canonical current job asset of each media key: newest
+    /// `updated_at`, then smallest `asset_id` (`CANONICAL_JOB_ASSET_TIE_BREAK`).
+    /// The ordered form of this lookup makes SurrealDB 3.2.4 read the
+    /// composite `match_job_asset_media` index backwards, about 6 ms per key
+    /// even for a single row; on a real library that held one seed unit near
+    /// 1.3 s (WP-089). A forward read of the key's few rows, with the same
+    /// choice made here, costs about 0.2 ms per key. A key that fills the
+    /// bound is read again with the ordered query, so the answer never
+    /// depends on the bound.
+    fn current_job_assets_unlocked(
+        &self,
+        media_keys: &[String],
+    ) -> Result<HashMap<String, JobAsset>, String> {
+        let mut current = HashMap::new();
+        let mut crowded = Vec::new();
+        for chunk in media_keys.chunks(LOOKUP_CHUNK_STATEMENTS) {
+            let mut batch = LookupBatch::default();
+            for media_key in chunk {
+                let name = batch.bind(media_key.as_str());
+                batch.rows(format!("SELECT * OMIT id FROM {JOB_ASSET_TABLE} WITH INDEX match_job_asset_media WHERE media_key = ${name} LIMIT {SOURCE_ROW_LIMIT};"));
+            }
+            let results = self.run_lookup_batch_unlocked(batch)?;
+            for (media_key, rows) in chunk.iter().zip(&results) {
+                let rows = decode_rows::<JobAsset>(rows)?;
+                if rows.len() >= SOURCE_ROW_LIMIT {
+                    crowded.push(media_key.clone());
+                    continue;
+                }
+                let newest = rows
+                    .into_iter()
+                    .filter(|asset| asset.media_key == *media_key)
+                    .reduce(|best, asset| {
+                        if canonical_job_asset_first(&asset, &best) {
+                            asset
+                        } else {
+                            best
+                        }
+                    });
+                if let Some(asset) = newest {
+                    current.insert(media_key.clone(), asset);
+                }
+            }
+        }
+        for chunk in crowded.chunks(LOOKUP_CHUNK_STATEMENTS) {
+            let mut batch = LookupBatch::default();
+            for media_key in chunk {
+                let name = batch.bind(media_key.as_str());
+                batch.rows(format!("SELECT * OMIT id FROM {JOB_ASSET_TABLE} WITH INDEX match_job_asset_media WHERE media_key = ${name} ORDER BY {CANONICAL_JOB_ASSET_TIE_BREAK} LIMIT 1;"));
+            }
+            let results = self.run_lookup_batch_unlocked(batch)?;
+            for (media_key, rows) in chunk.iter().zip(&results) {
+                if let Some(asset) = decode_rows::<JobAsset>(rows)?.into_iter().next() {
+                    current.insert(media_key.clone(), asset);
+                }
+            }
+        }
+        Ok(current)
+    }
+
     pub(crate) fn grouping_faces_unlocked(
         &self,
         face_ids: &[String],
@@ -1929,20 +2119,7 @@ impl MatchStore {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let mut assets: HashMap<String, JobAsset> = HashMap::new();
-        for chunk in media_keys.chunks(LOOKUP_CHUNK_STATEMENTS) {
-            let mut batch = LookupBatch::default();
-            for media_key in chunk {
-                let name = batch.bind(media_key.as_str());
-                batch.rows(format!("SELECT * OMIT id FROM {JOB_ASSET_TABLE} WITH INDEX match_job_asset_media WHERE media_key = ${name} ORDER BY updated_at DESC, asset_id ASC LIMIT 1;"));
-            }
-            let results = self.run_lookup_batch_unlocked(batch)?;
-            for (media_key, rows) in chunk.iter().zip(&results) {
-                if let Some(asset) = decode_rows::<JobAsset>(rows)?.into_iter().next() {
-                    assets.insert(media_key.clone(), asset);
-                }
-            }
-        }
+        let assets = self.current_job_assets_unlocked(&media_keys)?;
         let video_ids = survivors
             .iter()
             .filter_map(|(face, _)| face.face_id.strip_prefix("video-face-"))
@@ -2849,6 +3026,7 @@ impl MatchStore {
                                 policy_version: policy.version.to_string(),
                                 preset: policy.preset.as_str().to_string(),
                                 policy_digest: policy.digest(),
+                                link_similarity_hundredths: state.link_similarity_hundredths,
                                 model_generation: generation.to_string(),
                                 founding_face_id: seed_id.to_string(),
                                 cover_face_id: cover,

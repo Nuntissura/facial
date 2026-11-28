@@ -16,6 +16,9 @@ struct VideoRun<'a> {
     coordinator: &'a MediaIoCoordinator,
     root: &'a RootIdentity,
     cancelled: &'a AtomicBool,
+    /// A unit timeout fails only this asset, and the job continues on a
+    /// fresh worker (WP-089). Set for the still-image snapshot only.
+    fails_alone: bool,
 }
 impl VideoRun<'_> {
     fn compute<T>(
@@ -73,6 +76,25 @@ impl VideoRun<'_> {
         );
         let output = match result {
             Ok(value) => value,
+            Err(error)
+                if error.quarantined && error.code == "safe_unit_timeout" && self.fails_alone =>
+            {
+                let (Some(asset), Some(revision)) = (self.asset, revision.as_ref()) else {
+                    return Err("still-image unit timeout without an asset fence".into());
+                };
+                let settled = settle_match_asset_unit_timeout(
+                    self.store,
+                    self.job,
+                    asset,
+                    revision,
+                    worker,
+                    &error,
+                    || self.publication(revision, JobStage::Detect),
+                );
+                return Err(settled.err().unwrap_or_else(|| {
+                    format!("{MATCH_ASSET_UNIT_TIMEOUT}: still image recorded failed")
+                }));
+            }
             Err(error) if error.quarantined => {
                 settle_match_worker_failure(
                     self.store,
@@ -173,6 +195,7 @@ pub(super) fn video_discovery_snapshot(
         coordinator,
         root,
         cancelled,
+        fails_alone: false,
     }
     .snapshot(worker, path, expected_root)
 }
@@ -195,6 +218,7 @@ pub(super) fn image_asset_snapshot(
         coordinator,
         root,
         cancelled,
+        fails_alone: true,
     }
     .snapshot(worker, path, expected_root)
 }
@@ -316,6 +340,7 @@ pub(super) fn run_match_video_asset(
         coordinator,
         root: root_identity,
         cancelled,
+        fails_alone: false,
     };
     let fence = match_revision_fence(job, asset);
     let mut stage = asset.next_stage()?;
@@ -471,4 +496,85 @@ pub(super) fn run_match_video_asset(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, windows, debug_assertions))]
+mod tests {
+    use super::*;
+    use crate::match_store::{DesiredMode, JobLifecycle};
+    use crate::media_io::RootKind;
+
+    /// WP-089: a still image's fingerprint unit that outlives the safe unit
+    /// fails that image alone: the asset is recorded failed with
+    /// `safe_unit_timeout`, the worker is retired, and the job keeps running.
+    #[test]
+    fn wp089_still_snapshot_unit_timeout_fails_only_that_image() {
+        let root = std::env::temp_dir().join(format!(
+            "facial-wp089-still-snapshot-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = MatchStore::open(&root).unwrap();
+        let configured = store.configure_index_root(&root, vec![]).unwrap();
+        store
+            .register_model_generation("snapshot-timeout-model", true)
+            .unwrap();
+        store.set_desired_mode(DesiredMode::Running).unwrap();
+        let job = store
+            .create_job(&configured.root_id, "snapshot-timeout-model")
+            .unwrap();
+        let job = store
+            .set_job_lifecycle(&job.job_id, JobLifecycle::Running)
+            .unwrap();
+        let asset = store
+            .enqueue_asset(&job.job_id, "media/slow.jpg", "sha256:slow")
+            .unwrap();
+        let coordinator = MediaIoCoordinator::new();
+        let identity =
+            RootIdentity::new(configured.root_id, job.identity_revision, RootKind::Unknown);
+        let fence = match_revision_fence(&job, &asset);
+        let discovered = store
+            .acquire_background_stage(
+                &coordinator,
+                identity.clone(),
+                &fence,
+                JobStage::Discover,
+                match_stage_request(JobStage::Discover, 1, 0),
+            )
+            .unwrap();
+        store
+            .commit_asset_stage(&asset.asset_id, JobStage::Discover, &fence, &discovered)
+            .unwrap();
+        let asset = store.job_asset(&asset.asset_id).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let run = VideoRun {
+            store: &store,
+            job: &job,
+            asset: Some(&asset),
+            coordinator: &coordinator,
+            root: &identity,
+            cancelled: &cancelled,
+            fails_alone: true,
+        };
+        let mut worker = IsolatedMatchWorker::spawn_fault_harness().unwrap();
+        let error = run
+            .compute(&mut worker, |worker, fence| -> Result<(), WorkerError> {
+                Err(worker.hang_unit_for_test(fence))
+            })
+            .unwrap_err();
+        assert!(
+            error.starts_with(super::super::MATCH_ASSET_UNIT_TIMEOUT),
+            "{error}"
+        );
+        assert!(worker.confirmed_dead());
+        let asset = store.job_asset(&asset.asset_id).unwrap();
+        assert_eq!(asset.failure_code.as_deref(), Some("safe_unit_timeout"));
+        let job = store.job(&job.job_id).unwrap();
+        assert_eq!(job.lifecycle().unwrap(), JobLifecycle::Running);
+        drop(worker);
+        let db_path = crate::media_db::MediaDb::db_path(&root);
+        drop(store);
+        crate::surreal_store::wait_until_closed(&db_path).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

@@ -600,6 +600,9 @@ fn start_match_store_initialization(runtime: &Arc<Mutex<MatchStoreRuntime>>) -> 
                         Some(store.with_external_holds(Arc::clone(&state.external_holds)));
                 }
                 Err(error) => {
+                    // WP-089: the status keeps only the code; the cause goes to
+                    // stderr like indexing failures, so it can be diagnosed.
+                    eprintln!("Match store initialization failed: {error}");
                     state.error_code = Some(match_init_error_code(&error).to_string());
                 }
             }
@@ -890,6 +893,116 @@ fn settle_match_worker_failure(
     Err(format!(
         "{code}: isolated Match worker quarantined; explicit retry requires confirmed exit"
     ))
+}
+
+/// Prefix of the error with which `run_match_asset` reports that one asset's
+/// unit outlived the safe unit, that asset alone was recorded failed, and its
+/// worker was retired with a confirmed exit (WP-089).
+const MATCH_ASSET_UNIT_TIMEOUT: &str = "asset_unit_timeout";
+/// Assets in a row whose units time out before the job itself fails: that
+/// many points at the machine, not at one file.
+const MATCH_ASSET_TIMEOUT_LIMIT: u32 = 3;
+/// How long one asset's timeout waits for the retired worker to exit before
+/// it fails the job as before; no replacement starts without that exit.
+const MATCH_WORKER_RETIRE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Prefix of the error with which a model-load unit that outlived the safe
+/// unit reports that its worker was retired with a confirmed exit and the job
+/// was left running for a fresh worker (WP-089).
+const MATCH_PREPARATION_TIMEOUT: &str = "preparation_unit_timeout";
+/// Fresh workers one preparation starts after model-load timeouts; the next
+/// timeout fails the job as before.
+const MATCH_PREPARATION_RETRY_LIMIT: u32 = 3;
+
+/// Retire a worker whose unit outlived the safe unit without failing its job
+/// (WP-089). Returns the recorded message once the exit is confirmed; without
+/// a confirmed exit the job fails as `settle_match_worker_failure` does.
+fn retire_timed_out_match_worker(
+    store: &crate::match_store::MatchStore,
+    job: &crate::match_store::IndexJob,
+    fence: Option<&crate::match_store::RevisionFence>,
+    worker: &crate::match_worker::IsolatedMatchWorker,
+    error: &crate::match_worker::WorkerError,
+) -> Result<String, String> {
+    let message = format!("{}: {}", error.code, error.message);
+    store.record_worker_retirement(
+        &job.job_id,
+        worker.worker_id(),
+        &job.model_generation,
+        &message,
+        worker.confirmed_dead(),
+    )?;
+    let deadline = std::time::Instant::now() + MATCH_WORKER_RETIRE_WAIT;
+    while !worker.confirmed_dead() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if !worker.confirmed_dead() {
+        let failed = settle_match_worker_failure(store, job, fence, worker, error);
+        return Err(failed
+            .err()
+            .unwrap_or_else(|| format!("{}: isolated Match worker quarantined", error.code)));
+    }
+    store.acknowledge_worker_exit(worker.worker_id())?;
+    Ok(message)
+}
+
+/// A quarantined preparation unit (WP-089). A model-load timeout retires the
+/// worker and leaves the job running while `retire_on_timeout` holds, so the
+/// caller can prepare a fresh one; anything else settles as before.
+fn settle_match_preparation_failure(
+    store: &crate::match_store::MatchStore,
+    job: &crate::match_store::IndexJob,
+    worker: &crate::match_worker::IsolatedMatchWorker,
+    error: &crate::match_worker::WorkerError,
+    retire_on_timeout: bool,
+) -> Result<(), String> {
+    if retire_on_timeout && error.code == "safe_unit_timeout" {
+        let message = retire_timed_out_match_worker(store, job, None, worker, error)?;
+        return Err(format!("{MATCH_PREPARATION_TIMEOUT}: {message}"));
+    }
+    settle_match_worker_failure(store, job, None, worker, error)
+}
+
+/// Run one preparation attempt, and after each model-load timeout another on
+/// a fresh worker, at most `MATCH_PREPARATION_RETRY_LIMIT` times (WP-089).
+/// The last attempt is told not to retire, so its timeout fails the job.
+fn retry_match_preparation(
+    mut attempt: impl FnMut(bool) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let mut retries = 0u32;
+    loop {
+        let retire_on_timeout = retries < MATCH_PREPARATION_RETRY_LIMIT;
+        match attempt(retire_on_timeout) {
+            Err(error) if retire_on_timeout && error.starts_with(MATCH_PREPARATION_TIMEOUT) => {
+                retries += 1;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// One asset's inference unit outlived the safe unit (WP-089). The worker
+/// is retired; once its exit is confirmed the asset alone is recorded
+/// failed and the job continues on a replacement worker. Without a confirmed
+/// exit the job fails as `settle_match_worker_failure` does.
+fn settle_match_asset_unit_timeout(
+    store: &crate::match_store::MatchStore,
+    job: &crate::match_store::IndexJob,
+    asset: &crate::match_store::JobAsset,
+    fence: &crate::match_store::RevisionFence,
+    worker: &crate::match_worker::IsolatedMatchWorker,
+    error: &crate::match_worker::WorkerError,
+    failure_permit: impl FnOnce() -> Result<crate::match_store::MatchStagePermit, String>,
+) -> Result<(), String> {
+    let message = retire_timed_out_match_worker(store, job, Some(fence), worker, error)?;
+    let permit = failure_permit()?;
+    store.record_asset_failure(
+        &asset.asset_id,
+        "safe_unit_timeout",
+        &message,
+        fence,
+        &permit,
+    )?;
+    Err(format!("{MATCH_ASSET_UNIT_TIMEOUT}: {message}"))
 }
 
 struct MatchFileSnapshot {
@@ -1370,7 +1483,9 @@ fn run_match_asset(
                 return Ok(());
             }
             Err(error) => {
-                if match_admission_interrupted(&error)
+                // WP-089: already recorded failed, with its worker retired.
+                if error.starts_with(MATCH_ASSET_UNIT_TIMEOUT)
+                    || match_admission_interrupted(&error)
                     || store.job(&job.job_id)?.lifecycle()?
                         == crate::match_store::JobLifecycle::Failed
                 {
@@ -1413,6 +1528,17 @@ fn run_match_asset(
         );
         let header = match header {
             Ok(header) => header,
+            Err(error) if error.quarantined && error.code == "safe_unit_timeout" => {
+                return settle_match_asset_unit_timeout(
+                    store,
+                    job,
+                    asset,
+                    &fence,
+                    worker,
+                    &error,
+                    || acquire(JobStage::Detect, FUSED_OUTPUT_BUDGET_BYTES, 1),
+                )
+            }
             Err(error) if error.quarantined => {
                 return settle_match_worker_failure(store, job, Some(&fence), worker, &error)
             }
@@ -1459,16 +1585,94 @@ fn run_match_asset(
             compute_permit.finish(crate::media_io::PermitOutcome::Cancelled);
             return Err("Match admission changed before isolated inference".into());
         }
-        let result = worker.embed_pinned_image(&snapshot.final_path, &worker_fence);
+        // WP-089: one safe unit decodes and detects, and each further unit
+        // embeds at most STILL_FACES_PER_UNIT faces of the image the worker
+        // kept, so a crowded image never needs more than one unit can do.
+        let detected = worker.detect_pinned_image(&snapshot.final_path, &worker_fence);
         compute_permit.finish_after_worker(
-            if result.is_ok() {
+            if detected.is_ok() {
                 crate::media_io::PermitOutcome::Success
             } else {
                 crate::media_io::PermitOutcome::Error
             },
             worker,
         );
+        let result = match detected {
+            Err(error) => Err(error),
+            Ok(found) => {
+                let mut batch = crate::match_worker::WorkerFaceBatch {
+                    image_w: found.image_w,
+                    image_h: found.image_h,
+                    faces: Vec::with_capacity(found.faces),
+                    failures: Vec::new(),
+                };
+                let mut outcome = Ok(());
+                let mut first = 0;
+                while first < found.faces {
+                    let count = crate::match_worker::STILL_FACES_PER_UNIT.min(found.faces - first);
+                    let permit = retry_match_resource_pressure(
+                        cancelled,
+                        || match_worker_can_continue(store, &job.job_id, cancelled),
+                        || {
+                            store.acquire_worker_compute(
+                                coordinator,
+                                root_identity.clone(),
+                                &job.job_id,
+                                Some(&fence),
+                                match_cpu_compute_request(
+                                    worker.cpu_policy(),
+                                    header.file_size.max(FUSED_OUTPUT_BUDGET_BYTES),
+                                    header.working_bytes,
+                                ),
+                                &mut None,
+                            )
+                        },
+                    )?;
+                    let unit_fence = match_worker_fence(job, Some(asset), permit.admission_epoch());
+                    if cancelled.load(Ordering::Acquire)
+                        || unit_fence != worker_fence
+                        || store.external_admission_epoch() != unit_fence.admission_epoch
+                    {
+                        permit.finish(crate::media_io::PermitOutcome::Cancelled);
+                        return Err("Match admission changed before isolated inference".into());
+                    }
+                    let part =
+                        worker.embed_pinned_faces(&snapshot.final_path, first, count, &unit_fence);
+                    permit.finish_after_worker(
+                        if part.is_ok() {
+                            crate::media_io::PermitOutcome::Success
+                        } else {
+                            crate::media_io::PermitOutcome::Error
+                        },
+                        worker,
+                    );
+                    match part {
+                        Ok(part) => {
+                            batch.faces.extend(part.faces);
+                            batch.failures.extend(part.failures);
+                        }
+                        Err(error) => {
+                            outcome = Err(error);
+                            break;
+                        }
+                    }
+                    first += count;
+                }
+                outcome.map(|()| batch)
+            }
+        };
         if let Err(error) = &result {
+            if error.quarantined && error.code == "safe_unit_timeout" {
+                return settle_match_asset_unit_timeout(
+                    store,
+                    job,
+                    asset,
+                    &fence,
+                    worker,
+                    error,
+                    || acquire(JobStage::Detect, FUSED_OUTPUT_BUDGET_BYTES, 1),
+                );
+            }
             if error.quarantined {
                 return settle_match_worker_failure(store, job, Some(&fence), worker, error);
             }
@@ -1645,6 +1849,277 @@ fn run_match_asset(
     Ok(())
 }
 
+/// Spawn and prepare the job's isolated worker unless one is prepared for
+/// the job's model generation. `Ok(false)`: admission changed or the job may
+/// not continue, so the run stops quietly. Also replaces a worker that one
+/// asset's unit timeout retired (WP-089).
+#[allow(clippy::too_many_arguments)]
+fn ensure_prepared_match_job_worker(
+    store: &crate::match_store::MatchStore,
+    job: &crate::match_store::IndexJob,
+    job_id: &str,
+    worker: &mut Option<crate::match_worker::IsolatedMatchWorker>,
+    manifest_path: &Path,
+    coordinator: &crate::media_io::MediaIoCoordinator,
+    root_identity: &crate::media_io::RootIdentity,
+    cancelled: &AtomicBool,
+    cpu_policy: crate::match_worker::CpuExecutionPolicy,
+) -> Result<bool, String> {
+    // WP-089: a model-load unit that outlives the safe unit retires only its
+    // worker; preparation starts again on a fresh one.
+    retry_match_preparation(|retire_on_timeout| {
+        let outcome = prepare_match_job_worker_once(
+            store,
+            job,
+            job_id,
+            &mut *worker,
+            manifest_path,
+            coordinator,
+            root_identity,
+            cancelled,
+            cpu_policy,
+            retire_on_timeout,
+        );
+        if matches!(&outcome, Err(error) if error.starts_with(MATCH_PREPARATION_TIMEOUT)) {
+            worker.take();
+        }
+        outcome
+    })
+}
+
+fn prepare_match_job_worker_once(
+    store: &crate::match_store::MatchStore,
+    job: &crate::match_store::IndexJob,
+    job_id: &str,
+    worker: &mut Option<crate::match_worker::IsolatedMatchWorker>,
+    manifest_path: &Path,
+    coordinator: &crate::media_io::MediaIoCoordinator,
+    root_identity: &crate::media_io::RootIdentity,
+    cancelled: &AtomicBool,
+    cpu_policy: crate::match_worker::CpuExecutionPolicy,
+    retire_on_timeout: bool,
+) -> Result<bool, String> {
+    use crate::media_io::PermitOutcome;
+
+    if worker
+        .as_ref()
+        .is_some_and(|worker| worker.is_prepared_for(&job.model_generation))
+    {
+        return Ok(true);
+    }
+    if let Some(prior) = worker.as_mut() {
+        prior.release_dead_preparation_resources();
+    }
+    if crate::match_store::WORKER_MEMORY_LIMIT_BYTES == 0 {
+        return Err("worker_memory_policy_unset".into());
+    }
+    let preparation_buffers = retry_match_resource_pressure(
+        cancelled,
+        || match_worker_can_continue(store, job_id, cancelled),
+        || {
+            store
+                .governor()
+                .try_acquire(crate::match_store::ResourceRequest {
+                    queued_bytes: crate::identity::PREPARATION_BUFFER_BYTES,
+                    worker_memory_bytes: crate::match_store::WORKER_MEMORY_LIMIT_BYTES,
+                    ..Default::default()
+                })
+        },
+    )?;
+    let compute = retry_match_resource_pressure(
+        cancelled,
+        || match_worker_can_continue(store, job_id, cancelled),
+        || {
+            store.acquire_worker_compute(
+                coordinator,
+                root_identity.clone(),
+                job_id,
+                None,
+                match_cpu_compute_request(cpu_policy, 64 * 1024, 1),
+                &mut None,
+            )
+        },
+    )?;
+    let admitted = match_worker_fence(job, None, compute.admission_epoch());
+    let fresh = crate::match_worker::IsolatedMatchWorker::spawn_with_resources(
+        preparation_buffers,
+        worker.as_ref(),
+    );
+    *worker = Some(fresh.map_err(|error| format!("worker_failed: {}", error.message))?);
+    if cancelled.load(Ordering::Acquire)
+        || store.external_admission_epoch() != admitted.admission_epoch
+    {
+        compute.finish(PermitOutcome::Cancelled);
+        worker.take();
+        return Ok(false);
+    }
+    let compute = if cpu_policy == crate::match_worker::CpuExecutionPolicy::PrivateTwoThread {
+        let child = worker.as_mut().ok_or("isolated Match worker absent")?;
+        let initialized = child.initialize_production_cpu(cpu_policy, &compute, &admitted);
+        compute.finish_after_worker(
+            if initialized.is_ok() {
+                PermitOutcome::Success
+            } else {
+                PermitOutcome::Error
+            },
+            child,
+        );
+        if let Err(error) = initialized {
+            if error.quarantined {
+                return settle_match_preparation_failure(
+                    store,
+                    job,
+                    child,
+                    &error,
+                    retire_on_timeout,
+                )
+                .map(|()| false);
+            }
+            worker.take();
+            return Err(format!("{}: {}", error.code, error.message));
+        }
+        match retry_match_resource_pressure(
+            cancelled,
+            || match_worker_can_continue(store, job_id, cancelled),
+            || {
+                store.acquire_worker_compute(
+                    coordinator,
+                    root_identity.clone(),
+                    job_id,
+                    None,
+                    match_cpu_compute_request(cpu_policy, 64 * 1024, 1),
+                    &mut None,
+                )
+            },
+        ) {
+            Ok(compute) => compute,
+            Err(error) => {
+                worker.take();
+                return Err(error);
+            }
+        }
+    } else {
+        // Baseline keeps its original preparation permit without an init operation.
+        compute
+    };
+    if cancelled.load(Ordering::Acquire)
+        || compute.admission_epoch() != admitted.admission_epoch
+        || store.external_admission_epoch() != compute.admission_epoch()
+    {
+        compute.finish(PermitOutcome::Cancelled);
+        worker.take();
+        return Ok(false);
+    }
+    let child = worker.as_mut().ok_or("isolated Match worker absent")?;
+    let prepared = child.begin_preparation(
+        manifest_path,
+        crate::match_acceleration::ProbeRuntime::Cpu,
+        false,
+        &admitted,
+    );
+    compute.finish_after_worker(
+        if prepared.is_ok() {
+            PermitOutcome::Success
+        } else {
+            PermitOutcome::Error
+        },
+        child,
+    );
+    if let Err(error) = prepared {
+        if error.quarantined {
+            return settle_match_preparation_failure(store, job, child, &error, retire_on_timeout)
+                .map(|()| false);
+        }
+        let message = format!("{}: {}", error.code, error.message);
+        worker.take();
+        return Err(message);
+    }
+    if cancelled.load(Ordering::Acquire)
+        || store.external_admission_epoch() != admitted.admission_epoch
+        || !match_worker_can_continue(store, job_id, cancelled)?
+    {
+        worker.take();
+        return Ok(false);
+    }
+    let mut preparation_complete = false;
+    for _ in 0..128 {
+        if !match_worker_can_continue(store, job_id, cancelled)? {
+            worker.take();
+            return Ok(false);
+        }
+        let compute = match retry_match_resource_pressure(
+            cancelled,
+            || match_worker_can_continue(store, job_id, cancelled),
+            || {
+                store.acquire_worker_compute(
+                    coordinator,
+                    root_identity.clone(),
+                    job_id,
+                    None,
+                    match_cpu_compute_request(cpu_policy, 64 * 1024, 1),
+                    &mut None,
+                )
+            },
+        ) {
+            Ok(compute) => compute,
+            Err(error) => {
+                worker.take();
+                return Err(error);
+            }
+        };
+        let current = match_worker_fence(job, None, compute.admission_epoch());
+        if current != admitted || cancelled.load(Ordering::Acquire) {
+            compute.finish(PermitOutcome::Cancelled);
+            worker.take();
+            return Ok(false);
+        }
+        let child = worker.as_mut().ok_or("isolated Match worker absent")?;
+        let step = child.preparation_step(&current);
+        compute.finish_after_worker(
+            if step.is_ok() {
+                PermitOutcome::Success
+            } else {
+                PermitOutcome::Error
+            },
+            child,
+        );
+        match step {
+            Err(error) if error.quarantined => {
+                return settle_match_preparation_failure(
+                    store,
+                    job,
+                    child,
+                    &error,
+                    retire_on_timeout,
+                )
+                .map(|()| false)
+            }
+            Err(error) => {
+                worker.take();
+                return Err(format!("{}: {}", error.code, error.message));
+            }
+            Ok(complete) => {
+                if cancelled.load(Ordering::Acquire)
+                    || store.external_admission_epoch() != admitted.admission_epoch
+                    || !match_worker_can_continue(store, job_id, cancelled)?
+                {
+                    worker.take();
+                    return Ok(false);
+                }
+                if complete {
+                    preparation_complete = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !preparation_complete {
+        worker.take();
+        return Err("worker_input_limit: preparation checkpoint count exceeded".into());
+    }
+    Ok(true)
+}
+
 fn run_match_index_job(
     store: crate::match_store::MatchStore,
     job_id: String,
@@ -1698,205 +2173,18 @@ fn run_match_index_job_with_cpu_policy(
         }
         worker.take();
     }
-    if worker
-        .as_ref()
-        .is_none_or(|worker| !worker.is_prepared_for(&job.model_generation))
-    {
-        if let Some(prior) = worker.as_mut() {
-            prior.release_dead_preparation_resources();
-        }
-        if crate::match_store::WORKER_MEMORY_LIMIT_BYTES == 0 {
-            return Err("worker_memory_policy_unset".into());
-        }
-        let preparation_buffers = retry_match_resource_pressure(
-            &cancelled,
-            || match_worker_can_continue(&store, &job_id, &cancelled),
-            || {
-                store
-                    .governor()
-                    .try_acquire(crate::match_store::ResourceRequest {
-                        queued_bytes: crate::identity::PREPARATION_BUFFER_BYTES,
-                        worker_memory_bytes: crate::match_store::WORKER_MEMORY_LIMIT_BYTES,
-                        ..Default::default()
-                    })
-            },
-        )?;
-        let compute = retry_match_resource_pressure(
-            &cancelled,
-            || match_worker_can_continue(&store, &job_id, &cancelled),
-            || {
-                store.acquire_worker_compute(
-                    &coordinator,
-                    root_identity.clone(),
-                    &job_id,
-                    None,
-                    match_cpu_compute_request(cpu_policy, 64 * 1024, 1),
-                    &mut None,
-                )
-            },
-        )?;
-        let admitted = match_worker_fence(&job, None, compute.admission_epoch());
-        let fresh = crate::match_worker::IsolatedMatchWorker::spawn_with_resources(
-            preparation_buffers,
-            worker.as_ref(),
-        );
-        *worker = Some(fresh.map_err(|error| format!("worker_failed: {}", error.message))?);
-        if cancelled.load(Ordering::Acquire)
-            || store.external_admission_epoch() != admitted.admission_epoch
-        {
-            compute.finish(PermitOutcome::Cancelled);
-            worker.take();
-            return Ok(());
-        }
-        let compute = if cpu_policy == crate::match_worker::CpuExecutionPolicy::PrivateTwoThread {
-            let child = worker.as_mut().ok_or("isolated Match worker absent")?;
-            let initialized = child.initialize_production_cpu(cpu_policy, &compute, &admitted);
-            compute.finish_after_worker(
-                if initialized.is_ok() {
-                    PermitOutcome::Success
-                } else {
-                    PermitOutcome::Error
-                },
-                child,
-            );
-            if let Err(error) = initialized {
-                if error.quarantined {
-                    return settle_match_worker_failure(&store, &job, None, child, &error);
-                }
-                worker.take();
-                return Err(format!("{}: {}", error.code, error.message));
-            }
-            match retry_match_resource_pressure(
-                &cancelled,
-                || match_worker_can_continue(&store, &job_id, &cancelled),
-                || {
-                    store.acquire_worker_compute(
-                        &coordinator,
-                        root_identity.clone(),
-                        &job_id,
-                        None,
-                        match_cpu_compute_request(cpu_policy, 64 * 1024, 1),
-                        &mut None,
-                    )
-                },
-            ) {
-                Ok(compute) => compute,
-                Err(error) => {
-                    worker.take();
-                    return Err(error);
-                }
-            }
-        } else {
-            // Baseline keeps its original preparation permit without an init operation.
-            compute
-        };
-        if cancelled.load(Ordering::Acquire)
-            || compute.admission_epoch() != admitted.admission_epoch
-            || store.external_admission_epoch() != compute.admission_epoch()
-        {
-            compute.finish(PermitOutcome::Cancelled);
-            worker.take();
-            return Ok(());
-        }
-        let child = worker.as_mut().ok_or("isolated Match worker absent")?;
-        let prepared = child.begin_preparation(
-            manifest_path,
-            crate::match_acceleration::ProbeRuntime::Cpu,
-            false,
-            &admitted,
-        );
-        compute.finish_after_worker(
-            if prepared.is_ok() {
-                PermitOutcome::Success
-            } else {
-                PermitOutcome::Error
-            },
-            child,
-        );
-        if let Err(error) = prepared {
-            if error.quarantined {
-                return settle_match_worker_failure(&store, &job, None, child, &error);
-            }
-            let message = format!("{}: {}", error.code, error.message);
-            worker.take();
-            return Err(message);
-        }
-        if cancelled.load(Ordering::Acquire)
-            || store.external_admission_epoch() != admitted.admission_epoch
-            || !match_worker_can_continue(&store, &job_id, &cancelled)?
-        {
-            worker.take();
-            return Ok(());
-        }
-        let mut preparation_complete = false;
-        for _ in 0..128 {
-            if !match_worker_can_continue(&store, &job_id, &cancelled)? {
-                worker.take();
-                return Ok(());
-            }
-            let compute = match retry_match_resource_pressure(
-                &cancelled,
-                || match_worker_can_continue(&store, &job_id, &cancelled),
-                || {
-                    store.acquire_worker_compute(
-                        &coordinator,
-                        root_identity.clone(),
-                        &job_id,
-                        None,
-                        match_cpu_compute_request(cpu_policy, 64 * 1024, 1),
-                        &mut None,
-                    )
-                },
-            ) {
-                Ok(compute) => compute,
-                Err(error) => {
-                    worker.take();
-                    return Err(error);
-                }
-            };
-            let current = match_worker_fence(&job, None, compute.admission_epoch());
-            if current != admitted || cancelled.load(Ordering::Acquire) {
-                compute.finish(PermitOutcome::Cancelled);
-                worker.take();
-                return Ok(());
-            }
-            let child = worker.as_mut().ok_or("isolated Match worker absent")?;
-            let step = child.preparation_step(&current);
-            compute.finish_after_worker(
-                if step.is_ok() {
-                    PermitOutcome::Success
-                } else {
-                    PermitOutcome::Error
-                },
-                child,
-            );
-            match step {
-                Err(error) if error.quarantined => {
-                    return settle_match_worker_failure(&store, &job, None, child, &error)
-                }
-                Err(error) => {
-                    worker.take();
-                    return Err(format!("{}: {}", error.code, error.message));
-                }
-                Ok(complete) => {
-                    if cancelled.load(Ordering::Acquire)
-                        || store.external_admission_epoch() != admitted.admission_epoch
-                        || !match_worker_can_continue(&store, &job_id, &cancelled)?
-                    {
-                        worker.take();
-                        return Ok(());
-                    }
-                    if complete {
-                        preparation_complete = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if !preparation_complete {
-            worker.take();
-            return Err("worker_input_limit: preparation checkpoint count exceeded".into());
-        }
+    if !ensure_prepared_match_job_worker(
+        &store,
+        &job,
+        &job_id,
+        worker,
+        manifest_path,
+        &coordinator,
+        &root_identity,
+        &cancelled,
+        cpu_policy,
+    )? {
+        return Ok(());
     }
     crate::match_discovery::validate_begin(&root_path, &root.exclusions)?;
     let (_, _, root_resources) = admitted_match_discovery_worker(
@@ -2108,6 +2396,8 @@ fn run_match_index_job_with_cpu_policy(
         )?;
     }
 
+    // Assets in a row whose units timed out (WP-089).
+    let mut unit_timeouts = 0u32;
     for asset in store.job_assets(&job_id)? {
         if !match_worker_can_continue(&store, &job_id, &cancelled)? {
             return Ok(());
@@ -2122,7 +2412,7 @@ fn run_match_index_job_with_cpu_policy(
             let Some(source_path) = asset.source_path.as_deref() else {
                 continue;
             };
-            if let Err(error) = run_match_asset(
+            let outcome = run_match_asset(
                 &store,
                 &job,
                 &asset,
@@ -2132,7 +2422,34 @@ fn run_match_index_job_with_cpu_policy(
                 &coordinator,
                 &root_identity,
                 &cancelled,
-            ) {
+            );
+            // WP-089: one asset whose unit timed out is already recorded
+            // failed and its worker retired; the job goes on with a new one.
+            if matches!(&outcome, Err(error) if error.starts_with(MATCH_ASSET_UNIT_TIMEOUT)) {
+                unit_timeouts += 1;
+                worker.take();
+                if unit_timeouts >= MATCH_ASSET_TIMEOUT_LIMIT {
+                    return outcome;
+                }
+                if !ensure_prepared_match_job_worker(
+                    &store,
+                    &job,
+                    &job_id,
+                    worker,
+                    manifest_path,
+                    &coordinator,
+                    &root_identity,
+                    &cancelled,
+                    cpu_policy,
+                )? {
+                    return Ok(());
+                }
+                continue;
+            }
+            if outcome.is_ok() {
+                unit_timeouts = 0;
+            }
+            if let Err(error) = outcome {
                 if match_admission_interrupted(&error) {
                     return Ok(());
                 }
@@ -3252,9 +3569,11 @@ impl FacialService {
                 self.purge_match_face_crops_into(&mut receipt);
                 Ok(receipt)
             }
-            Action::RegroupUnnamed => {
-                self.match_regroup_unnamed(request.preset.as_deref(), request.confirmed)
-            }
+            Action::RegroupUnnamed => self.match_regroup_unnamed(
+                request.preset.as_deref(),
+                request.link_similarity,
+                request.confirmed,
+            ),
             Action::GroupingDryRun => self.match_grouping_dry_run(
                 &request.link_similarities,
                 request.seed_limit.unwrap_or(20_000) as usize,
@@ -8679,6 +8998,199 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// WP-089: one asset whose unit outlives the safe unit is recorded
+    /// failed with `safe_unit_timeout`, its worker is retired with a
+    /// confirmed exit, and the job stays running for the next asset.
+    #[test]
+    #[cfg(all(windows, debug_assertions))]
+    fn wp089_asset_unit_timeout_fails_only_that_asset_and_retires_the_worker() {
+        use crate::match_store::{JobLifecycle, JobStage, MatchStore};
+        use crate::match_worker::IsolatedMatchWorker;
+        use crate::media_io::{MediaIoCoordinator, RootIdentity, RootKind};
+        let root = test_root("wp089-asset-unit-timeout");
+        let store = MatchStore::open(&root).unwrap();
+        let configured = store.configure_index_root(&root, vec![]).unwrap();
+        store
+            .register_model_generation("unit-timeout-model", true)
+            .unwrap();
+        store
+            .set_desired_mode(crate::match_store::DesiredMode::Running)
+            .unwrap();
+        let job = store
+            .create_job(&configured.root_id, "unit-timeout-model")
+            .unwrap();
+        let job = store
+            .set_job_lifecycle(&job.job_id, JobLifecycle::Running)
+            .unwrap();
+        let slow = store
+            .enqueue_asset(&job.job_id, "media/slow.jpg", "sha256:slow")
+            .unwrap();
+        let next = store
+            .enqueue_asset(&job.job_id, "media/next.jpg", "sha256:next")
+            .unwrap();
+        let coordinator = MediaIoCoordinator::new();
+        let identity =
+            RootIdentity::new(configured.root_id, job.identity_revision, RootKind::Unknown);
+        // Inference runs after discovery, at the detect stage.
+        let fence = match_revision_fence(&job, &slow);
+        let discovered = store
+            .acquire_background_stage(
+                &coordinator,
+                identity.clone(),
+                &fence,
+                JobStage::Discover,
+                match_stage_request(JobStage::Discover, 1, 0),
+            )
+            .unwrap();
+        store
+            .commit_asset_stage(&slow.asset_id, JobStage::Discover, &fence, &discovered)
+            .unwrap();
+        let slow = store.job_asset(&slow.asset_id).unwrap();
+        let fence = match_revision_fence(&job, &slow);
+        let mut worker = IsolatedMatchWorker::spawn_fault_harness().unwrap();
+        let error = worker.hang_unit_for_test(&match_worker_fence(&job, Some(&slow), 1));
+        assert_eq!(error.code, "safe_unit_timeout");
+        assert!(error.quarantined);
+        let settled =
+            settle_match_asset_unit_timeout(&store, &job, &slow, &fence, &worker, &error, || {
+                store.acquire_background_stage(
+                    &coordinator,
+                    identity.clone(),
+                    &fence,
+                    JobStage::Detect,
+                    match_stage_request(JobStage::Detect, 1, 1),
+                )
+            })
+            .unwrap_err();
+        assert!(settled.starts_with(MATCH_ASSET_UNIT_TIMEOUT), "{settled}");
+        assert!(worker.confirmed_dead());
+        let slow = store.job_asset(&slow.asset_id).unwrap();
+        assert_eq!(slow.failure_code.as_deref(), Some("safe_unit_timeout"));
+        assert!(store
+            .job_asset(&next.asset_id)
+            .unwrap()
+            .failure_code
+            .is_none());
+        let job = store.job(&job.job_id).unwrap();
+        assert_eq!(job.lifecycle().unwrap(), JobLifecycle::Running);
+        assert!(job.failure_code.is_none());
+        assert!(match_worker_can_continue(&store, &job.job_id, &AtomicBool::new(false)).unwrap());
+        drop(worker);
+        let db_path = crate::media_db::MediaDb::db_path(&root);
+        drop(store);
+        crate::surreal_store::wait_until_closed(&db_path).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// WP-089: after a model-load timeout preparation runs again on a fresh
+    /// worker, at most three times; the fourth attempt may not retire, so its
+    /// timeout fails the job. Other failures are never retried.
+    #[test]
+    fn wp089_model_load_timeouts_retry_on_fresh_workers_then_fail_the_job() {
+        let timed_out = |retire: bool| {
+            Err(if retire {
+                format!("{MATCH_PREPARATION_TIMEOUT}: safe_unit_timeout: model load")
+            } else {
+                "safe_unit_timeout: isolated Match worker quarantined; explicit retry requires confirmed exit".into()
+            })
+        };
+        let mut calls = Vec::new();
+        let recovered = retry_match_preparation(|retire| {
+            calls.push(retire);
+            if calls.len() < 4 {
+                timed_out(retire)
+            } else {
+                Ok(true)
+            }
+        });
+        assert_eq!(recovered, Ok(true));
+        assert_eq!(calls, [true, true, true, false]);
+
+        let mut calls = Vec::new();
+        let failed = retry_match_preparation(|retire| {
+            calls.push(retire);
+            timed_out(retire)
+        })
+        .unwrap_err();
+        assert_eq!(calls, [true, true, true, false]);
+        assert!(failed.starts_with("safe_unit_timeout: isolated Match worker quarantined"));
+
+        let mut calls = 0;
+        let other = retry_match_preparation(|_| {
+            calls += 1;
+            Err("worker_failed: model missing".into())
+        });
+        assert_eq!(other, Err("worker_failed: model missing".into()));
+        assert_eq!(calls, 1);
+
+        let mut calls = 0;
+        assert_eq!(
+            retry_match_preparation(|_| {
+                calls += 1;
+                Ok(false)
+            }),
+            Ok(false)
+        );
+        assert_eq!(calls, 1);
+    }
+
+    /// WP-089: a model-load unit that outlives the safe unit retires its
+    /// worker with a confirmed exit and leaves the job running for a fresh
+    /// worker; the last allowed attempt fails the job as before.
+    #[test]
+    #[cfg(all(windows, debug_assertions))]
+    fn wp089_preparation_timeout_retires_the_worker_and_leaves_the_job_running() {
+        use crate::match_store::{JobLifecycle, MatchStore};
+        use crate::match_worker::IsolatedMatchWorker;
+        let root = test_root("wp089-preparation-timeout");
+        let store = MatchStore::open(&root).unwrap();
+        let configured = store.configure_index_root(&root, vec![]).unwrap();
+        store
+            .register_model_generation("preparation-timeout-model", true)
+            .unwrap();
+        store
+            .set_desired_mode(crate::match_store::DesiredMode::Running)
+            .unwrap();
+        let job = store
+            .create_job(&configured.root_id, "preparation-timeout-model")
+            .unwrap();
+        let job = store
+            .set_job_lifecycle(&job.job_id, JobLifecycle::Running)
+            .unwrap();
+
+        let mut worker = IsolatedMatchWorker::spawn_fault_harness().unwrap();
+        let error = worker.hang_unit_for_test(&match_worker_fence(&job, None, 1));
+        assert_eq!(error.code, "safe_unit_timeout");
+        assert!(error.quarantined);
+        let retired =
+            settle_match_preparation_failure(&store, &job, &worker, &error, true).unwrap_err();
+        assert!(retired.starts_with(MATCH_PREPARATION_TIMEOUT), "{retired}");
+        assert!(worker.confirmed_dead());
+        let current = store.job(&job.job_id).unwrap();
+        assert_eq!(current.lifecycle().unwrap(), JobLifecycle::Running);
+        assert!(current.failure_code.is_none());
+        assert!(match_worker_can_continue(&store, &job.job_id, &AtomicBool::new(false)).unwrap());
+        drop(worker);
+
+        let mut last = IsolatedMatchWorker::spawn_fault_harness().unwrap();
+        let error = last.hang_unit_for_test(&match_worker_fence(&job, None, 1));
+        let failed =
+            settle_match_preparation_failure(&store, &job, &last, &error, false).unwrap_err();
+        assert!(!failed.starts_with(MATCH_PREPARATION_TIMEOUT), "{failed}");
+        let current = store.job(&job.job_id).unwrap();
+        assert_eq!(current.lifecycle().unwrap(), JobLifecycle::Failed);
+        assert_eq!(current.failure_code.as_deref(), Some("safe_unit_timeout"));
+        let exit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !last.confirmed_dead() && std::time::Instant::now() < exit {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(last);
+        let db_path = crate::media_db::MediaDb::db_path(&root);
+        drop(store);
+        crate::surreal_store::wait_until_closed(&db_path).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     #[cfg(all(windows, debug_assertions))]
     fn wp086_late_owned_job_exit_acknowledges_quarantine_and_admits_retry() {
@@ -8895,6 +9407,7 @@ mod tests {
             confirmation_token: None,
             conflict_policy: None,
             preset: None,
+            link_similarity: None,
             link_similarities: Vec::new(),
             seed_limit: None,
             confirmed: false,

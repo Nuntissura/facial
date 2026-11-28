@@ -1899,6 +1899,20 @@ supersedes the corresponding statement in the WP-050..WP-063 sections.
   admitted safe unit checkpoints or ends within a 2,000 ms wall-clock limit. Timeout rejects
   late results, quarantines the worker/model generation, releases its leases, and permits
   retry only through a fresh isolated worker; non-cooperative work never runs in-process.
+  A still image is decoded and detected in one safe unit and its faces are embedded in
+  further units of at most four faces, with the result of one pass (WP-089). When one
+  asset's unit outlives the limit, that asset alone is recorded failed with
+  `safe_unit_timeout`; once the retired worker's exit is confirmed the job continues on
+  a fresh isolated worker, and three such assets in a row fail the job.
+  A preparation unit that outlives the limit retires its worker the same way and
+  preparation restarts on a fresh isolated worker, at most three times; the next
+  timeout fails the job. A request that finds the database owner queue full (admitted
+  count or reserved frame bytes) waits for admission until its own execution deadline
+  and is refused only then, undispatched and without commit uncertainty (WP-089).
+  Trusted-search reconciliation, which runs when the Match store opens, reads the
+  trusted-template memberships and fetches each member's assignment, face and
+  embedding by record key; it never reads the face, embedding or assignment table
+  whole (WP-089).
   Media, CLIP and Match retain one application store at
   `<workspace_root>/.facial/media/surrealdb`, owned by a hidden supervised Rust
   child rather than an engine handle in the GUI process. Protocol, client,
@@ -2101,12 +2115,19 @@ supersedes the corresponding statement in the WP-050..WP-063 sections.
   Strict automatic recognition, its WP-082 calibration gate, and trusted-reference
   enrollment are unchanged.
 - Grouping policy is the versioned record `unnamed-grouping-policy-v1`, bound to the model
-  generation and stored on every group row. The operator chooses a named preset and never
-  sees raw numbers: **Strict** (default, link similarity 0.60) or **Balanced** (0.50). Both
+  generation and stored on every group row. The operator chooses a named preset,
+  **Strict** (default, link similarity 0.60) or **Balanced** (0.50), or, by explicit
+  operator request of 2026-11-28, sets the link similarity with a slider in Settings ->
+  Match: 0.50 to 0.70 in steps of 0.01, with Reset to default (0.60). A custom value is
+  stored in hundredths on the grouping state and on every group formed under it, is part
+  of the policy digest, and takes effect only through a confirmed regroup; a preset
+  chosen without a value, or the preset's own value, clears it (schema 24). Both
   use minimum quality 0.70, three independent density families, a 112-source-pixel minimum
   face-box shorter side, 64 neighbours per seed, 16 exemplars per group, and at most three
-  retries per deferred face. These values are provisional until the read-only calibration
-  dry run on the operator library fixes them; no error rate is claimed from them. The
+  retries per deferred face. These are the values the read-only calibration dry run on
+  the operator library ran with; from its counts the operator confirmed Strict at 0.60 on
+  2026-11-28 (governance/validation/wp-089-grouping-calibration-v1.yaml). The library has
+  no identity labels, so no error rate is claimed from them. The
   explicit unnamed cluster review of 17.8 keeps explicitly selected faces and
   caller-supplied thresholds. The preset lives in regenerable grouping state, so
   `rebuild_match_analysis` and `clear_all_match_data` return it to Strict.

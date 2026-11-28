@@ -1,0 +1,96 @@
+artifact_id: VAL-WP-089-GROUPING-CALIBRATION-V1
+artifact_kind: calibration-dry-run-report
+schema_version: 1
+workpacket_id: WP-089
+status: report-recorded-strict-0.60-confirmed
+updated_at: "2026-11-28"
+authority:
+  - governance/workpackets/wp-089-match-unnamed-face-groups-v1.yaml
+  - specs/app-spec.md
+  - topology.yaml
+library:
+  description: operator library named in the WP-089 packet note of 2026-11-27; top level only, every subfolder excluded
+  images_discovered: 12152
+  images_indexed: 10976
+  decode_failures_above_header_budget: 997
+  images_without_a_face: 179
+  stored_in_repo: false
+run:
+  command: facial-cli match_grouping_dry_run
+  gui_running: false
+  build: release, uncommitted WP-089 source of 2026-11-28 (build-artifacts/wp089-build-53.log)
+  started_at: "2026-11-28T03:44:14Z"
+  finished_at: "2026-11-28T04:19:20Z"
+  duration_s: 2107
+  scope: read_only_calibration_dry_run
+  writes: 0
+  privacy: {face_ids: false, media_keys: false, names: false, vectors: false}
+report:
+  policy_version: unnamed-grouping-policy-v1
+  preset: strict
+  fixed_policy:
+    exemplars_per_group: 16
+    minimum_face_side_px: 112
+    minimum_independent_families: 3
+    minimum_quality: 0.70
+    neighbours_per_seed: 64
+  scanned_faces: 13045
+  eligible_seeds: 11655
+  ineligible_faces: {face_below_size_floor: 1132, quality_or_alignment: 258}
+  seed_limit: 20000
+  truncated_at_seed_limit: false
+  index_probe: {state: passed, queries: 4, expected_neighbours: 81, omitted_neighbours: 0, omitted_by_filtered_query: 0, plan_uses_hnsw: true}
+  lanes:
+    - link_similarity: 0.50
+      groups: 640
+      grouped_faces: 9849
+      deferred_seeds: 1389
+      ambiguous_seeds: 976
+      largest_group_faces: 96
+      lowest_in_group_similarity: 0.5000
+      group_size_histogram: {"3_4": 100, "5_9": 188, "10_24": 234, "25_99": 118}
+      group_family_histogram: {"3_4": 246, "5_9": 226, "10_24": 137, "25_99": 31}
+    - link_similarity: 0.55
+      groups: 733
+      grouped_faces: 9446
+      deferred_seeds: 2160
+      ambiguous_seeds: 323
+      largest_group_faces: 101
+      lowest_in_group_similarity: 0.5500
+      group_size_histogram: {"3_4": 143, "5_9": 266, "10_24": 233, "25_99": 90, "100_plus": 1}
+      group_family_histogram: {"3_4": 362, "5_9": 235, "10_24": 112, "25_99": 24}
+    - link_similarity: 0.60
+      groups: 794
+      grouped_faces: 8578
+      deferred_seeds: 3178
+      ambiguous_seeds: 81
+      largest_group_faces: 76
+      lowest_in_group_similarity: 0.6000
+      group_size_histogram: {"3_4": 182, "5_9": 296, "10_24": 250, "25_99": 66}
+      group_family_histogram: {"3_4": 480, "5_9": 207, "10_24": 96, "25_99": 11}
+    - link_similarity: 0.65
+      groups: 787
+      grouped_faces: 7091
+      deferred_seeds: 4699
+      ambiguous_seeds: 8
+      largest_group_faces: 59
+      lowest_in_group_similarity: 0.6500
+      group_size_histogram: {"3_4": 193, "5_9": 340, "10_24": 224, "25_99": 30}
+      group_family_histogram: {"3_4": 534, "5_9": 200, "10_24": 50, "25_99": 3}
+meaning:
+  ambiguous_seed: an eligible face that agrees with every exemplar of two or more existing groups at the link similarity; it is left ungrouped, never merged (grouping.rs, SeedDecision::Ambiguous)
+  deferred_seed: an eligible face without enough independent agreeing families to join or form a group (insufficient_density)
+  error_rates: not measured; the library has no identity labels, so no false-merge or false-split rate is claimed
+derived:
+  share_of_eligible_grouped: {"0.50": 0.845, "0.55": 0.810, "0.60": 0.736, "0.65": 0.608}
+  share_of_eligible_ambiguous: {"0.50": 0.0837, "0.55": 0.0277, "0.60": 0.0069, "0.65": 0.0007}
+  grouped_faces_lost_per_ambiguous_seed_removed:
+    "0.50_to_0.55": 0.62
+    "0.55_to_0.60": 3.59
+    "0.60_to_0.65": 20.37
+  reading: from 0.50 to 0.60 ambiguous seeds fall 92 percent for 13 percent fewer grouped faces; above 0.60 each removed ambiguous seed costs about 20 grouped faces
+policy_decision:
+  decision_ref: D-089-3
+  shipped_default: strict link similarity 0.60
+  confirmation: {by: operator, at: "2026-11-28", verbatim: Keep 0.60, alternative_offered: 0.65}
+  balanced_preset: unchanged at 0.50; no decision was asked or made from this report

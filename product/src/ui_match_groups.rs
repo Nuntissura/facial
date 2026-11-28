@@ -1434,6 +1434,128 @@ impl FacialApp {
     /// Queue the confirmed regroup as a receipt-backed maintenance intent.
     fn submit_match_regroup(&mut self) {
         let preset = self.match_groups.preset_choice.clone();
+        self.submit_match_regroup_request(preset, None);
+    }
+
+    /// Match settings: the link similarity slider of unnamed grouping, its
+    /// reset to the default, and the confirmed regroup that applies it
+    /// (WP-089). Values are hundredths; the store bounds them.
+    pub(crate) fn draw_match_grouping_similarity(&mut self, ui: &mut egui::Ui) {
+        let setting = self
+            .match_settings_snapshot
+            .get("grouping")
+            .cloned()
+            .unwrap_or_default();
+        let hundredths = |key: &str, fallback: u32| {
+            setting
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .map_or(fallback, |value| value as u32)
+        };
+        let active = hundredths("link_similarity_hundredths", 60);
+        let default = hundredths("default_hundredths", 60);
+        let minimum = hundredths("minimum_hundredths", 50);
+        let maximum = hundredths("maximum_hundredths", 70);
+        let custom = setting["custom"].as_bool().unwrap_or(false);
+        let shown = |value: u32| format!("{:.2}", f64::from(value) / 100.0);
+        let in_force = if custom {
+            "custom"
+        } else if active == default {
+            "default"
+        } else {
+            "Balanced preset"
+        };
+        let pending = self.match_grouping_slider.unwrap_or(active);
+        let mut value = f64::from(pending) / 100.0;
+        let editable = !self.match_snapshot_loading && !self.match_grouping_confirm;
+        // One row inside Match processing, so the sections below stay in view.
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Grouping link similarity");
+            let slider = ui
+                .scope(|ui| {
+                    theme::transport_slider(ui, 140.0);
+                    ui.add_enabled(
+                        editable,
+                        egui::Slider::new(
+                            &mut value,
+                            f64::from(minimum) / 100.0..=f64::from(maximum) / 100.0,
+                        )
+                        .step_by(0.01)
+                        .fixed_decimals(2)
+                        .trailing_fill(true),
+                    )
+                })
+                .inner
+                .on_hover_text(
+                    "Unnamed grouping. Higher groups fewer faces and mixes different people less often; lower groups more faces. A new value takes effect after a confirmed regroup.",
+                );
+            if slider.changed() {
+                self.match_grouping_slider = Some((value * 100.0).round() as u32);
+            }
+            if pending == active {
+                ui.label(
+                    egui::RichText::new(format!("({in_force})"))
+                        .small()
+                        .color(theme::ink_faint()),
+                );
+            }
+            if ui
+                .add_enabled(
+                    editable && pending != default,
+                    egui::Button::new(format!("Reset to default ({})", shown(default))),
+                )
+                .clicked()
+            {
+                self.match_grouping_slider = Some(default);
+            }
+        });
+        if pending == active {
+            return;
+        }
+        if !self.match_grouping_confirm {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "In force: {} ({in_force}). The new value takes effect only after a confirmed regroup.",
+                    shown(active)
+                ));
+                if ui.button("Apply and regroup…").clicked() {
+                    self.match_grouping_confirm = true;
+                }
+                if ui.button("Keep current").clicked() {
+                    self.match_grouping_slider = None;
+                }
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "Delete all unnamed groups and regroup at {}? Named people are not changed.",
+                    shown(pending)
+                ));
+                if ui.button("Confirm regroup").clicked() {
+                    // The intent file is written after the draw pass.
+                    self.defer_match_action(move |app, _| {
+                        app.submit_match_regroup_request(
+                            Some("strict".to_string()),
+                            Some(pending as f32 / 100.0),
+                        );
+                        app.match_grouping_slider = None;
+                        app.match_grouping_confirm = false;
+                    });
+                }
+                if ui.button("Cancel").clicked() {
+                    self.match_grouping_confirm = false;
+                }
+            });
+        }
+    }
+
+    /// Queue a confirmed regroup with a preset and an optional custom link
+    /// similarity as a receipt-backed maintenance intent (WP-089).
+    fn submit_match_regroup_request(
+        &mut self,
+        preset: Option<String>,
+        link_similarity: Option<f32>,
+    ) {
         let command = ApiCommand {
             action_id: format!("match-regroup-{}", uuid::Uuid::new_v4().simple()),
             protocol_version: api::API_PROTOCOL_VERSION,
@@ -1448,6 +1570,7 @@ impl FacialApp {
                 confirmation_token: None,
                 conflict_policy: None,
                 preset,
+                link_similarity,
                 link_similarities: Vec::new(),
                 seed_limit: None,
                 confirmed: true,
@@ -1855,8 +1978,9 @@ impl FacialApp {
         }
     }
 
-    /// Named preset and the explicit, confirmed regroup. Raw thresholds are
-    /// never shown or accepted here.
+    /// Named preset and the explicit, confirmed regroup. The numeric link
+    /// similarity is set in Match settings (WP-089); here it is only named
+    /// when a custom value is in force.
     fn draw_match_group_policy(&mut self, ui: &mut egui::Ui, page: &serde_json::Value) {
         let active = page["preset"].as_str().unwrap_or("strict").to_string();
         let mut choice = self
@@ -1901,6 +2025,18 @@ impl FacialApp {
                 egui::RichText::new(
                     "The chosen preset takes effect only after a confirmed regroup.",
                 )
+                .small()
+                .color(theme::ink_faint()),
+            );
+        }
+        // WP-089: a value set with the Match settings slider is in force.
+        if page["custom_link_similarity"].as_bool() == Some(true) {
+            let value = page["link_similarity_hundredths"].as_u64().unwrap_or(60);
+            ui.label(
+                egui::RichText::new(format!(
+                    "Custom link similarity {:.2} from Match settings is in force; regrouping with a preset replaces it.",
+                    value as f64 / 100.0
+                ))
                 .small()
                 .color(theme::ink_faint()),
             );

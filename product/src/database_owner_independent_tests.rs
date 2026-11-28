@@ -825,3 +825,108 @@ fn owner_job_exits_with_abrupt_parent_and_releases_committed_store() {
     drop(reopened);
     close_workspace(&root);
 }
+
+/// Two slow foreground queries hold the owner queue's two admissions, then a
+/// Match unit asks for a third. Returns its elapsed time and outcome.
+fn wp089_third_request_behind_full_queue(
+    store: &surreal_store::Store,
+    foreground_sleep_ms: u64,
+    match_deadline: Duration,
+) -> (Duration, Result<(), String>) {
+    let sleepers = (0..2)
+        .map(|_| {
+            let db = store.db();
+            std::thread::spawn(move || {
+                surreal_store::run(async move {
+                    db.query(format!("SLEEP {foreground_sleep_ms}ms;"))
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .check()
+                        .map_err(|error| error.to_string())?;
+                    Ok::<(), String>(())
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    let admitted = Instant::now() + Duration::from_secs(2);
+    while store.owner_diagnostics()["pending_count"].as_u64() != Some(2) {
+        assert!(
+            Instant::now() < admitted,
+            "the two foreground queries never filled the owner queue"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let started = Instant::now();
+    let scope = store.begin_match_unit(started + match_deadline).unwrap();
+    let db = store.db();
+    let outcome = surreal_store::run(async move {
+        db.query("RETURN 1;")
+            .await
+            .map_err(|error| error.to_string())?
+            .check()
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    });
+    let elapsed = started.elapsed();
+    drop(scope);
+    for sleeper in sleepers {
+        sleeper.join().unwrap().unwrap();
+    }
+    (elapsed, outcome)
+}
+
+/// WP-089: a full owner queue is waited out within the request's deadline;
+/// before this, the third request failed at once and failed its Match job.
+#[test]
+fn wp089_full_owner_queue_waits_for_its_turn_within_the_deadline() {
+    let root = workspace("queue-wait");
+    let store = surreal_store::open(&MediaDb::db_path(&root)).unwrap();
+    let (elapsed, outcome) =
+        wp089_third_request_behind_full_queue(&store, 400, Duration::from_millis(2_000));
+    outcome.expect("the third request was refused instead of waiting for its turn");
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "the third request ran before the queue drained: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1_900),
+        "waiting for the queue overran the Match deadline: {elapsed:?}"
+    );
+    drop(store);
+    close_workspace(&root);
+}
+
+/// WP-089: when the queue stays full past the deadline the request is
+/// refused unchanged, nothing was dispatched, and the owner is not retired.
+#[test]
+fn wp089_full_owner_queue_refuses_undispatched_at_the_deadline() {
+    let root = workspace("queue-deadline");
+    let store = surreal_store::open(&MediaDb::db_path(&root)).unwrap();
+    let before = store.owner_diagnostics();
+    let (elapsed, outcome) =
+        wp089_third_request_behind_full_queue(&store, 1_500, Duration::from_millis(600));
+    let error = outcome.expect_err("a request behind a full queue escaped its deadline");
+    assert!(
+        error.contains("database_owner_queue_bytes_limit"),
+        "wrong refusal behind a full queue: {error}"
+    );
+    assert!(
+        !error.contains("commit_outcome_unknown"),
+        "an undispatched request acquired commit uncertainty: {error}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(450),
+        "the request was refused without waiting for its turn: {elapsed:?}"
+    );
+    let after = store.owner_diagnostics();
+    assert_eq!(
+        after["epoch"], before["epoch"],
+        "a queue refusal retired the owner"
+    );
+    assert_eq!(
+        after["pid"], before["pid"],
+        "a queue refusal replaced the owner"
+    );
+    drop(store);
+    close_workspace(&root);
+}

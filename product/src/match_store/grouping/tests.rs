@@ -793,7 +793,7 @@ fn wp089_incremental_pass_keeps_members_and_full_regroup_reproduces_groups() {
 
     // The full regroup is the deterministic reference: run it twice.
     let before = operator_truth(&fx.store);
-    let receipt = fx.store.regroup_unnamed(None).unwrap();
+    let receipt = fx.store.regroup_unnamed(None, None).unwrap();
     assert_eq!(receipt["action"], "regroup_unnamed");
     // The regroup itself writes one row; the pass that follows removes the
     // old groups in pages before it groups again.
@@ -806,7 +806,7 @@ fn wp089_incremental_pass_keeps_members_and_full_regroup_reproduces_groups() {
         .into_iter()
         .map(|group| (group.cluster_id, group.face_count, group.exemplar_face_ids))
         .collect::<Vec<_>>();
-    fx.store.regroup_unnamed(None).unwrap();
+    fx.store.regroup_unnamed(None, None).unwrap();
     run_pass(&fx.store);
     assert_eq!(reference, members(&fx.store));
     assert_eq!(
@@ -1285,7 +1285,7 @@ fn wp089_kept_row_counts_match_the_tables_through_every_kind_of_change() {
     // A regroup writes one row. The old groups stay until the next pass
     // removes them in pages; the counts then start again from zero.
     let before = fx.store.grouping_state().unwrap().counts_json();
-    let receipt = fx.store.regroup_unnamed(None).unwrap();
+    let receipt = fx.store.regroup_unnamed(None, None).unwrap();
     assert_eq!(receipt["rows_to_remove"], before);
     assert_eq!(clusters(&fx.store).len(), 2);
     assert_kept_counts(&fx.store);
@@ -2445,7 +2445,8 @@ fn wp089_schema_v22_store_migrates_to_v23_with_empty_group_tables() {
         .unwrap()
         .unwrap();
     assert_eq!(marker["schema_version"], MATCH_SCHEMA_VERSION);
-    assert_eq!(MATCH_SCHEMA_VERSION, 23);
+    // The 22 -> 23 step is followed by the 23 -> 24 step.
+    assert_eq!(MATCH_SCHEMA_VERSION, 24);
     assert_eq!(fx.store.count(FACE_TABLE).unwrap(), faces_before);
     for (table, _) in GROUPING_TABLES {
         assert_eq!(fx.store.count(table).unwrap(), 0, "{table}");
@@ -2455,5 +2456,239 @@ fn wp089_schema_v22_store_migrates_to_v23_with_empty_group_tables() {
     assert!(!fx.store.bootstrap_grouping_request().unwrap());
     run_pass(&fx.store);
     assert_eq!(clusters(&fx.store).len(), 1);
+    close(fx);
+}
+
+/// WP-089: a schema 23 store without the custom link similarity fields
+/// migrates to 24 and then stores a custom value.
+#[test]
+fn wp089_schema_v23_store_migrates_to_v24_with_the_custom_similarity_field() {
+    let fx = fixture("migration-v24");
+    let db = fx.store.store.db();
+    surreal_store::run(async move {
+        db.query(format!(
+            "BEGIN TRANSACTION; REMOVE FIELD link_similarity_hundredths ON TABLE {GROUPING_STATE_TABLE}; REMOVE FIELD link_similarity_hundredths ON TABLE {MACHINE_CLUSTER_TABLE}; UPDATE match_schema_state:global SET schema_version = 23; COMMIT TRANSACTION;"
+        ))
+        .await
+        .map_err(|error| error.to_string())?
+        .check()
+        .map_err(|error| error.to_string())?;
+        Ok::<(), String>(())
+    })
+    .unwrap();
+    let fx = reopen(fx);
+    let marker: Value = fx
+        .store
+        .get_one("match_schema_state", "global")
+        .unwrap()
+        .unwrap();
+    assert_eq!(marker["schema_version"], 24);
+    fx.store.regroup_unnamed(None, Some(65)).unwrap();
+    assert_eq!(
+        fx.store
+            .grouping_state()
+            .unwrap()
+            .link_similarity_hundredths,
+        Some(65)
+    );
+    close(fx);
+}
+
+/// WP-089: the Match settings slider value. A custom link similarity is
+/// stored, kept by a plain regroup, carried by every group formed under it,
+/// cleared by a preset or by its own preset value, and bounded.
+#[test]
+fn wp089_custom_link_similarity_regroups_resets_and_is_bounded() {
+    let fx = fixture("custom-similarity");
+    seed_person(&fx, "kept", 27, 3);
+    let strict = GroupingPolicy::for_preset(GroupingPreset::Strict);
+    assert_eq!(
+        fx.store
+            .grouping_state()
+            .unwrap()
+            .link_similarity_hundredths,
+        None
+    );
+
+    let receipt = fx
+        .store
+        .regroup_unnamed(Some(GroupingPreset::Strict), Some(62))
+        .unwrap();
+    assert_eq!(receipt["link_similarity_hundredths"], 62);
+    assert_eq!(receipt["custom_link_similarity"], true);
+    let state = fx.store.grouping_state().unwrap();
+    assert_eq!(state.link_similarity_hundredths, Some(62));
+    let policy = state.policy().unwrap();
+    assert_eq!(policy.link_similarity, 0.62);
+    assert_eq!(state.policy_digest, policy.digest());
+    assert_ne!(state.policy_digest, strict.digest());
+    run_pass(&fx.store);
+    let formed = clusters(&fx.store);
+    assert!(!formed.is_empty());
+    assert!(formed
+        .iter()
+        .all(|cluster| cluster.link_similarity_hundredths == Some(62)
+            && cluster.policy_digest == policy.digest()));
+
+    // A regroup without a choice keeps the custom value.
+    fx.store.regroup_unnamed(None, None).unwrap();
+    assert_eq!(
+        fx.store
+            .grouping_state()
+            .unwrap()
+            .link_similarity_hundredths,
+        Some(62)
+    );
+    // Reset to the default: the preset's own value is no custom value.
+    let reset = fx
+        .store
+        .regroup_unnamed(Some(GroupingPreset::Strict), Some(60))
+        .unwrap();
+    assert_eq!(reset["custom_link_similarity"], false);
+    let state = fx.store.grouping_state().unwrap();
+    assert_eq!(state.link_similarity_hundredths, None);
+    assert_eq!(state.policy_digest, strict.digest());
+    // A preset alone clears a custom value.
+    fx.store
+        .regroup_unnamed(Some(GroupingPreset::Strict), Some(55))
+        .unwrap();
+    fx.store
+        .regroup_unnamed(Some(GroupingPreset::Balanced), None)
+        .unwrap();
+    assert_eq!(
+        fx.store
+            .grouping_state()
+            .unwrap()
+            .link_similarity_hundredths,
+        None
+    );
+    for value in [49, 71] {
+        assert!(fx.store.regroup_unnamed(None, Some(value)).is_err());
+    }
+    assert_eq!(fx.store.grouping_state().unwrap().preset, "balanced");
+
+    let setting = fx.store.grouping_link_similarity_setting().unwrap();
+    assert_eq!(setting["link_similarity_hundredths"], 50);
+    assert_eq!(setting["custom"], false);
+    assert_eq!(setting["default_hundredths"], 60);
+    assert_eq!(setting["minimum_hundredths"], 50);
+    assert_eq!(setting["maximum_hundredths"], 70);
+    assert_eq!(link_similarity_hundredths(0.62), Some(62));
+    assert_eq!(link_similarity_hundredths(0.50), Some(50));
+    assert_eq!(link_similarity_hundredths(0.70), Some(70));
+    assert_eq!(link_similarity_hundredths(0.625), None);
+    assert_eq!(link_similarity_hundredths(0.49), None);
+    assert_eq!(link_similarity_hundredths(f32::NAN), None);
+    close(fx);
+}
+
+/// The canonical job asset of one media key by the ordered query that the
+/// forward lookup replaced.
+fn ordered_current_asset(store: &MatchStore, media_key: &str) -> Option<JobAsset> {
+    let mut batch = LookupBatch::default();
+    let name = batch.bind(media_key);
+    batch.rows(format!("SELECT * OMIT id FROM {JOB_ASSET_TABLE} WITH INDEX match_job_asset_media WHERE media_key = ${name} ORDER BY {CANONICAL_JOB_ASSET_TIE_BREAK} LIMIT 1;"));
+    let results = store.run_lookup_batch_unlocked(batch).unwrap();
+    decode_rows::<JobAsset>(&results[0])
+        .unwrap()
+        .into_iter()
+        .next()
+}
+
+/// Write job-asset rows of one media key with chosen `updated_at` and
+/// `asset_id` values, cloned from a real enqueued row.
+fn write_asset_rows(store: &MatchStore, template: &JobAsset, rows: &[(&str, String)]) {
+    let rows = rows
+        .iter()
+        .map(|(updated_at, asset_id)| {
+            let mut asset = template.clone();
+            asset.updated_at = (*updated_at).to_string();
+            asset.asset_id = asset_id.clone();
+            (asset_id.clone(), serde_json::to_value(&asset).unwrap())
+        })
+        .collect::<Vec<_>>();
+    let upserts = rows
+        .iter()
+        .map(|(id, value)| (JOB_ASSET_TABLE, id.as_str(), value.clone()))
+        .collect::<Vec<_>>();
+    let _guard = store.mutation_write_guard("fixture job assets").unwrap();
+    store
+        .transactional_upserts_deletes_unlocked(&upserts, &[])
+        .unwrap();
+}
+
+/// WP-089: the forward current-source lookup picks exactly the row the
+/// ordered query picks: newest `updated_at`, then the smallest `asset_id`,
+/// also when a key holds more rows than the forward read takes.
+#[test]
+fn wp089_forward_current_source_lookup_equals_the_ordered_query() {
+    let fx = fixture("current-source");
+    let template = fx
+        .store
+        .enqueue_asset(&fx.job.job_id, "media/history.jpg", "sha256:history")
+        .unwrap();
+    let tie = fx
+        .store
+        .enqueue_asset(&fx.job.job_id, "media/tie.jpg", "sha256:tie")
+        .unwrap();
+    let crowded = fx
+        .store
+        .enqueue_asset(&fx.job.job_id, "media/crowded.jpg", "sha256:crowded")
+        .unwrap();
+    write_asset_rows(
+        &fx.store,
+        &template,
+        &[
+            ("2030-01-01T10:00:00.000Z", "job-asset-b".into()),
+            ("2030-01-01T12:00:00.000Z", "job-asset-c".into()),
+            ("2030-01-01T11:00:00.000Z", "job-asset-a".into()),
+        ],
+    );
+    write_asset_rows(
+        &fx.store,
+        &tie,
+        &[
+            ("2027-01-01T00:00:00.000Z", "job-asset-tie-z".into()),
+            ("2027-01-01T00:00:00.000Z", "job-asset-tie-B".into()),
+            ("2027-01-01T00:00:00.000Z", "job-asset-tie-a".into()),
+        ],
+    );
+    let many = (0..SOURCE_ROW_LIMIT + 8)
+        .map(|index| {
+            (
+                format!("2026-10-{:02}T08:00:00.000Z", 1 + index % 28),
+                index,
+            )
+        })
+        .collect::<Vec<_>>();
+    let many_rows = many
+        .iter()
+        .map(|(updated_at, index)| (updated_at.as_str(), format!("job-asset-crowded-{index:03}")))
+        .collect::<Vec<_>>();
+    write_asset_rows(&fx.store, &crowded, &many_rows);
+    let keys = vec![
+        template.media_key.clone(),
+        tie.media_key.clone(),
+        crowded.media_key.clone(),
+        "media/missing.jpg".to_string(),
+    ];
+    let current = {
+        let _guard = fx.store.database_read_guard("test").unwrap();
+        fx.store.current_job_assets_unlocked(&keys).unwrap()
+    };
+    for key in &keys {
+        let ordered = {
+            let _guard = fx.store.database_read_guard("test").unwrap();
+            ordered_current_asset(&fx.store, key)
+        };
+        assert_eq!(
+            current.get(key).map(|asset| asset.asset_id.clone()),
+            ordered.map(|asset| asset.asset_id),
+            "{key}"
+        );
+    }
+    // Spot checks independent of the database ordering.
+    assert_eq!(current[&template.media_key].asset_id, "job-asset-c");
+    assert!(!current.contains_key("media/missing.jpg"));
     close(fx);
 }

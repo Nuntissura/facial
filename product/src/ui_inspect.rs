@@ -899,12 +899,61 @@ pub fn run(config: AppConfig, out_dir: Option<PathBuf>, tabs: &[Tab]) -> Result<
             egui::vec2(1280.0, 800.0),
             &[
                 "MATCH PROCESSING",
+                "Grouping link similarity",
+                "(default)",
                 "Manage people",
                 "INDEX ROOTS",
                 "JOBS AND FAILURES",
             ],
             true,
         )?;
+        // WP-089: the Match settings link similarity slider with a custom
+        // value in force, and with a pending value awaiting its regroup.
+        for (base, preset, title, required) in [
+            (
+                "settings_match_grouping_custom",
+                "settings_grouping_custom",
+                "Settings Match grouping slider with a custom value",
+                &[
+                    "Grouping link similarity",
+                    "(custom)",
+                    "Reset to default (0.60)",
+                ][..],
+            ),
+            (
+                "settings_match_grouping_pending",
+                "settings_grouping_pending",
+                "Settings Match grouping slider with a value not yet applied",
+                &[
+                    "In force: 0.60 (default). The new value takes effect only after a confirmed regroup.",
+                    "Apply and regroup…",
+                    "Keep current",
+                ][..],
+            ),
+            (
+                "settings_match_grouping_confirm",
+                "settings_grouping_confirm",
+                "Settings Match grouping slider confirming a regroup",
+                &[
+                    "Delete all unnamed groups and regroup at 0.55? Named people are not changed.",
+                    "Confirm regroup",
+                    "Cancel",
+                ][..],
+            ),
+        ] {
+            capture_match_preset(
+                &mut app,
+                &ctx,
+                &root,
+                &mut index_rows,
+                base,
+                preset,
+                title,
+                egui::vec2(1280.0, 800.0),
+                required,
+                true,
+            )?;
+        }
         for (base, preset, title, size, required, forbidden) in [
             (
                 "match_viewer_no_identity",

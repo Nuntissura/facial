@@ -84,6 +84,31 @@ pub(crate) struct WorkerDetectionBatch {
     pub faces: Vec<WorkerDetection>,
 }
 
+/// Faces found in the pinned still image by `DetectPinnedImage` (WP-089).
+/// The worker keeps the decoded image and the detections; only their count
+/// leaves it, so caller geometry can never redirect alignment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkerStillDetections {
+    pub image_w: u32,
+    pub image_h: u32,
+    pub faces: usize,
+}
+
+/// Faces one `EmbedPinnedFaces` unit embeds. One face costs about 110 ms on
+/// the two-thread production executor (WP-089 measurement on a real
+/// library), so four leave a wide margin inside the 2,000 ms safe unit.
+pub(crate) const STILL_FACES_PER_UNIT: usize = 4;
+
+/// The decoded still image and its detections between `DetectPinnedImage`
+/// and the `EmbedPinnedFaces` units of the same pinned source.
+struct PinnedStill {
+    source_path: PathBuf,
+    media_fingerprint: String,
+    image: image::RgbImage,
+    detections: Vec<crate::identity::Face>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Prepared {
@@ -157,6 +182,17 @@ enum Operation {
     },
     EmbedPinnedImage {
         source_path: PathBuf,
+    },
+    /// Decode and detect the pinned still image and keep both (WP-089).
+    DetectPinnedImage {
+        source_path: PathBuf,
+    },
+    /// Embed detections `first..first + count` of the image kept by
+    /// `DetectPinnedImage`, at most `STILL_FACES_PER_UNIT` (WP-089).
+    EmbedPinnedFaces {
+        source_path: PathBuf,
+        first: usize,
+        count: usize,
     },
     CandidatePrepare {
         manifest: PathBuf,
@@ -257,6 +293,7 @@ enum Output {
     Prepared(Prepared),
     Faces(WorkerFaceBatch),
     Detections(WorkerDetectionBatch),
+    StillDetections(WorkerStillDetections),
     Decoded(Option<crate::match_video_decode::DecodedVideoSample>),
     DiscoveryReady,
     DiscoveryStep(crate::match_discovery::Step),
@@ -617,8 +654,11 @@ impl IsolatedMatchWorker {
             .spawn(move || {
                 while let Ok(request) = receive.recv() {
                     let operation = match &request.body {
-                        Operation::Detect { .. } => "detect",
-                        Operation::Embed { .. } | Operation::EmbedPinnedImage { .. } | Operation::EmbedVideoExemplar { .. } => "embed",
+                        Operation::Detect { .. } | Operation::DetectPinnedImage { .. } => "detect",
+                        Operation::Embed { .. }
+                        | Operation::EmbedPinnedImage { .. }
+                        | Operation::EmbedPinnedFaces { .. }
+                        | Operation::EmbedVideoExemplar { .. } => "embed",
                         Operation::PreparationStep => "preparation_step",
                         Operation::Decode { .. } | Operation::DecodeExact { .. } => "decode",
                         Operation::FingerprintStep => "fingerprint_step",
@@ -986,6 +1026,15 @@ impl IsolatedMatchWorker {
         self.latest_operation_id = Some(operation_id.clone());
         crate::runtime_evidence::note_worker_control("parent_request_begin", &self.worker_id,
             &operation_id, "other", Some(fence), Some(start));
+        // WP-089: a timeout names the operation, so a job's stored failure
+        // message says which unit outlived the safe unit.
+        let timed_out = format!(
+            "Match safe unit exceeded 2000 ms in {}",
+            serde_json::to_value(&body)
+                .ok()
+                .and_then(|value| value["operation"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "unknown".to_string())
+        );
         let request = Request {
             protocol: 1,
             worker_id: self.worker_id.clone(),
@@ -1010,10 +1059,7 @@ impl IsolatedMatchWorker {
             .responses
             .recv_timeout(SAFE_UNIT_LIMIT.saturating_sub(start.elapsed()));
         if start.elapsed() >= SAFE_UNIT_LIMIT {
-            return Err(self.quarantine(
-                WorkerError::new("safe_unit_timeout", "Match safe unit exceeded 2000 ms"),
-                fence,
-            ));
+            return Err(self.quarantine(WorkerError::new("safe_unit_timeout", timed_out), fence));
         }
         let response = match response {
             Ok(Ok(response)) => response,
@@ -1023,10 +1069,7 @@ impl IsolatedMatchWorker {
                 )
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(self.quarantine(
-                    WorkerError::new("safe_unit_timeout", "Match safe unit exceeded 2000 ms"),
-                    fence,
-                ))
+                return Err(self.quarantine(WorkerError::new("safe_unit_timeout", timed_out), fence))
             }
             Err(error) => {
                 return Err(self.quarantine(
@@ -1240,17 +1283,103 @@ impl IsolatedMatchWorker {
         }
     }
 
-    pub(crate) fn embed_pinned_image(
+    /// Test only: run one unit that outlives the safe unit, as a hung
+    /// inference would (WP-089). Needs a fault-harness worker.
+    #[cfg(all(test, windows, debug_assertions))]
+    pub(crate) fn hang_unit_for_test(&mut self, fence: &WorkerFence) -> WorkerError {
+        match self.execute(
+            Operation::Harness {
+                fault: HarnessFault::Hang,
+            },
+            fence,
+        ) {
+            Ok(_) => panic!("a hung harness unit must time out"),
+            Err(error) => error,
+        }
+    }
+
+    /// First safe unit of a still image: decode and detect, kept in the
+    /// worker. Embedding follows in `embed_pinned_faces` units (WP-089).
+    pub(crate) fn detect_pinned_image(
         &mut self,
         source_path: &Path,
         fence: &WorkerFence,
-    ) -> Result<WorkerFaceBatch, WorkerError> {
-        self.embed_operation(
-            Operation::EmbedPinnedImage {
+    ) -> Result<WorkerStillDetections, WorkerError> {
+        if !self.is_prepared_for(&fence.model_generation) {
+            return Err(WorkerError::new(
+                "worker_not_prepared",
+                "prepare exact model generation before detection",
+            ));
+        }
+        let output = self.execute(
+            Operation::DetectPinnedImage {
                 source_path: source_path.to_owned(),
             },
             fence,
-        )
+        )?;
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(self.quarantine(
+                WorkerError::new("safe_unit_timeout", "Match detection exceeded 2000 ms"),
+                fence,
+            ));
+        }
+        match output {
+            Output::StillDetections(found)
+                if found.image_w > 0
+                    && found.image_h > 0
+                    && (1..=MAX_FACES).contains(&found.faces) =>
+            {
+                Ok(found)
+            }
+            _ => Err(self.quarantine(
+                WorkerError::new("worker_invalid_output", "invalid bounded detector result"),
+                fence,
+            )),
+        }
+    }
+
+    /// Embed detections `first..first + count` of the still image that
+    /// `detect_pinned_image` kept; `count` is at most `STILL_FACES_PER_UNIT`.
+    pub(crate) fn embed_pinned_faces(
+        &mut self,
+        source_path: &Path,
+        first: usize,
+        count: usize,
+        fence: &WorkerFence,
+    ) -> Result<WorkerFaceBatch, WorkerError> {
+        if count == 0 || count > STILL_FACES_PER_UNIT || first >= MAX_FACES {
+            return Err(WorkerError::new(
+                "worker_input_limit",
+                "still face range exceeds the unit bound",
+            ));
+        }
+        let batch = self.embed_operation(
+            Operation::EmbedPinnedFaces {
+                source_path: source_path.to_owned(),
+                first,
+                count,
+            },
+            fence,
+        )?;
+        let range = first..first + count;
+        if batch.faces.len() + batch.failures.len() != count
+            || batch
+                .failures
+                .iter()
+                .any(|failure| !range.contains(&failure.detection_index))
+        {
+            return Err(self.quarantine(
+                WorkerError::new(
+                    "worker_invalid_output",
+                    "still face range result does not match the request",
+                ),
+                fence,
+            ));
+        }
+        Ok(batch)
     }
 
     pub(crate) fn embed_video_exemplar(
@@ -1839,36 +1968,36 @@ fn valid_batch(batch: &WorkerFaceBatch, generation: &str) -> bool {
         })
 }
 
+fn wire_face(face: crate::identity::FaceEmbedding) -> WorkerFace {
+    WorkerFace {
+        bbox: face.face.bbox,
+        score: face.face.score,
+        landmarks: face.face.landmarks,
+        bbox_normalized: face.bbox_normalized,
+        landmarks_normalized: face.landmarks_normalized,
+        detection_score: face.quality.detection_score,
+        face_fraction: face.quality.face_fraction,
+        alignment_valid: face.quality.alignment_valid,
+        embedding: face.embedding.values().to_vec(),
+        embedding_dim: face.embedding_dim,
+        generation: face.generation,
+    }
+}
+
+fn wire_face_failure(failure: crate::identity::FaceFailure) -> WorkerFaceFailure {
+    WorkerFaceFailure {
+        detection_index: failure.detection_index,
+        code: failure.code,
+        message: failure.message,
+    }
+}
+
 fn wire_face_batch(batch: crate::identity::FaceBatch) -> WorkerFaceBatch {
     WorkerFaceBatch {
         image_w: batch.image_w,
         image_h: batch.image_h,
-        faces: batch
-            .faces
-            .into_iter()
-            .map(|face| WorkerFace {
-                bbox: face.face.bbox,
-                score: face.face.score,
-                landmarks: face.face.landmarks,
-                bbox_normalized: face.bbox_normalized,
-                landmarks_normalized: face.landmarks_normalized,
-                detection_score: face.quality.detection_score,
-                face_fraction: face.quality.face_fraction,
-                alignment_valid: face.quality.alignment_valid,
-                embedding: face.embedding.values().to_vec(),
-                embedding_dim: face.embedding_dim,
-                generation: face.generation,
-            })
-            .collect(),
-        failures: batch
-            .failures
-            .into_iter()
-            .map(|failure| WorkerFaceFailure {
-                detection_index: failure.detection_index,
-                code: failure.code,
-                message: failure.message,
-            })
-            .collect(),
+        faces: batch.faces.into_iter().map(wire_face).collect(),
+        failures: batch.failures.into_iter().map(wire_face_failure).collect(),
     }
 }
 
@@ -1969,6 +2098,7 @@ pub(crate) fn worker_entry(args: &[String]) -> i32 {
     let mut source: Option<crate::match_video_decode::VideoSourceReader> = None;
     let mut discovery: Option<crate::match_discovery::Discovery> = None;
     let mut decoded_frames = std::collections::VecDeque::<String>::new();
+    let mut pinned_still: Option<PinnedStill> = None;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut reader = stdin.lock();
@@ -2359,6 +2489,111 @@ pub(crate) fn worker_entry(args: &[String]) -> i32 {
                     })()
                 })
                 .and_then(|result| result)
+            }
+            Operation::DetectPinnedImage { source_path } => {
+                pinned_still = None;
+                let detected = production_cpu_scope(&production_executor, &response.fence, || {
+                    (|| {
+                        let reader = source.as_ref().ok_or_else(|| {
+                            WorkerError::new("source_not_pinned", "pin image before inference")
+                        })?;
+                        let bytes = reader
+                            .image_bytes(&source_path, &response.fence.media_fingerprint)
+                            .map_err(|error| WorkerError::new("source_not_pinned", error))?;
+                        inspect_image_bytes(&bytes)?;
+                        let engine = engine
+                            .as_ref()
+                            .filter(|engine| engine.generation() == response.fence.model_generation)
+                            .ok_or_else(|| {
+                                WorkerError::new("worker_not_prepared", "exact generation required")
+                            })?;
+                        engine
+                            .detect_still_bytes(&bytes, &source_path)
+                            .map_err(|error| WorkerError::new(&error.code, error.message))
+                    })()
+                })
+                .and_then(|result| result);
+                match detected {
+                    Ok((_, detections)) if detections.len() > MAX_FACES => Err(WorkerError::new(
+                        "worker_input_limit",
+                        "still image holds more faces than one image may",
+                    )),
+                    Ok((image, detections)) => {
+                        let found = WorkerStillDetections {
+                            image_w: image.width(),
+                            image_h: image.height(),
+                            faces: detections.len(),
+                        };
+                        pinned_still = Some(PinnedStill {
+                            source_path,
+                            media_fingerprint: response.fence.media_fingerprint.clone(),
+                            image,
+                            detections,
+                        });
+                        Ok(Output::StillDetections(found))
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Operation::EmbedPinnedFaces {
+                source_path,
+                first,
+                count,
+            } => {
+                let embedded = production_cpu_scope(&production_executor, &response.fence, || {
+                    let still = pinned_still
+                        .as_ref()
+                        .filter(|still| {
+                            still.source_path == source_path
+                                && still.media_fingerprint == response.fence.media_fingerprint
+                                && source
+                                    .as_ref()
+                                    .is_some_and(|reader| reader.matches(&source_path))
+                        })
+                        .ok_or_else(|| {
+                            WorkerError::new(
+                                "stale_detection",
+                                "detect the pinned still image before embedding its faces",
+                            )
+                        })?;
+                    if count == 0
+                        || count > STILL_FACES_PER_UNIT
+                        || first
+                            .checked_add(count)
+                            .is_none_or(|end| end > still.detections.len())
+                    {
+                        return Err(WorkerError::new(
+                            "worker_input_limit",
+                            "still face range is outside the kept detections",
+                        ));
+                    }
+                    let engine = engine
+                        .as_ref()
+                        .filter(|engine| engine.generation() == response.fence.model_generation)
+                        .ok_or_else(|| {
+                            WorkerError::new("worker_not_prepared", "exact generation required")
+                        })?;
+                    let (faces, failures) = engine.embed_detection_range(
+                        &still.image,
+                        &still.detections[first..first + count],
+                        first,
+                    );
+                    Ok(Output::Faces(WorkerFaceBatch {
+                        image_w: still.image.width(),
+                        image_h: still.image.height(),
+                        faces: faces.into_iter().map(wire_face).collect(),
+                        failures: failures.into_iter().map(wire_face_failure).collect(),
+                    }))
+                })
+                .and_then(|result| result);
+                // The last range releases the kept image.
+                if pinned_still
+                    .as_ref()
+                    .is_some_and(|still| first.saturating_add(count) >= still.detections.len())
+                {
+                    pinned_still = None;
+                }
+                embedded
             }
             Operation::DiscoveryBegin { root, exclusions } => {
                 discovery.take();

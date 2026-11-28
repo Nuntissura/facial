@@ -27,6 +27,8 @@ use tract::prelude::*;
 
 mod preparation;
 pub(crate) use preparation::{PreparationSession, PREPARATION_BUFFER_BYTES};
+#[cfg(test)]
+mod unit_timing_tests;
 
 #[cfg(all(not(windows), unix))]
 use std::os::fd::AsRawFd;
@@ -708,7 +710,33 @@ impl IdentityEngine {
         self.embed_detections(img, vec![face])
     }
 
-    fn embed_faces_rgb(&self, img: RgbImage) -> IdentityResult<FaceBatch> {
+    /// Decode a captured still snapshot and detect every face: the first half
+    /// of `embed_faces_bytes`, with the same errors. The Match worker keeps
+    /// the decoded image and these detections and embeds them in bounded
+    /// ranges through `embed_detection_range`, so one image is split into
+    /// safe units whatever its face count, with output identical to the
+    /// one-shot path (WP-089).
+    pub(crate) fn detect_still_bytes(
+        &self,
+        encoded: &[u8],
+        source_path: &Path,
+    ) -> IdentityResult<(RgbImage, Vec<Face>)> {
+        let img = image::load_from_memory(encoded)
+            .map_err(|e| {
+                IdentityError::new(
+                    "image_decode_failed",
+                    format!("{}: {e}", source_path.display()),
+                )
+            })?
+            .to_rgb8();
+        let detections = self.detect_rgb(&img)?;
+        if detections.is_empty() {
+            return Err(missing_face_error());
+        }
+        Ok((img, detections))
+    }
+
+    fn detect_rgb(&self, img: &RgbImage) -> IdentityResult<Vec<Face>> {
         let (image_w, image_h) = img.dimensions();
         if image_w == 0 || image_h == 0 {
             return Err(IdentityError::new(
@@ -716,21 +744,43 @@ impl IdentityEngine {
                 "decoded image is empty",
             ));
         }
-        let detections = self.detector.detect_all(&img, DET_THRESHOLD)?;
+        self.detector.detect_all(img, DET_THRESHOLD)
+    }
+
+    fn embed_faces_rgb(&self, img: RgbImage) -> IdentityResult<FaceBatch> {
+        let detections = self.detect_rgb(&img)?;
         self.embed_detections(img, detections)
     }
 
     fn embed_detections(&self, img: RgbImage, detections: Vec<Face>) -> IdentityResult<FaceBatch> {
         let (image_w, image_h) = img.dimensions();
         if detections.is_empty() {
-            return Err(IdentityError::new(
-                "missing_face",
-                "YuNet found no face above the alignment floor",
-            ));
+            return Err(missing_face_error());
         }
+        let (faces, failures) = self.embed_detection_range(&img, &detections, 0);
+        Ok(FaceBatch {
+            image_w,
+            image_h,
+            faces,
+            failures,
+            image: img,
+        })
+    }
+
+    /// Align and embed `detections`, which start at `first` in the image's
+    /// full detection list; failures carry that absolute index.
+    pub(crate) fn embed_detection_range(
+        &self,
+        img: &RgbImage,
+        detections: &[Face],
+        first: usize,
+    ) -> (Vec<FaceEmbedding>, Vec<FaceFailure>) {
+        let (image_w, image_h) = img.dimensions();
         let mut faces = Vec::with_capacity(detections.len());
         let mut failures = Vec::new();
-        for (detection_index, face) in detections.into_iter().enumerate() {
+        for (offset, face) in detections.iter().enumerate() {
+            let detection_index = first + offset;
+            let face = face.clone();
             let result = validate_face(&face, image_w, image_h)
                 .and_then(|_| {
                     align_112(&img, &face.landmarks).ok_or_else(|| {
@@ -767,13 +817,7 @@ impl IdentityEngine {
                 }),
             }
         }
-        Ok(FaceBatch {
-            image_w,
-            image_h,
-            faces,
-            failures,
-            image: img,
-        })
+        (faces, failures)
     }
 
     pub fn embed_with_detection(&self, image_path: &Path) -> IdentityResult<GateDetect> {
@@ -1283,6 +1327,13 @@ fn generation_for_manifest(manifest: &InferenceManifest) -> IdentityResult<Strin
     let bytes = serde_json::to_vec(&basis)
         .map_err(|e| IdentityError::new("manifest_invalid", e.to_string()))?;
     Ok(sha256_hex(&bytes))
+}
+
+fn missing_face_error() -> IdentityError {
+    IdentityError::new(
+        "missing_face",
+        "YuNet found no face above the alignment floor",
+    )
 }
 
 fn validate_face(face: &Face, image_w: u32, image_h: u32) -> IdentityResult<()> {

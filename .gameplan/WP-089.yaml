@@ -11,10 +11,11 @@ precedence: 'on conflict CODEX, role profile, WP contract, WP-STATE, MT win; cor
 scope: wp
 assignment: WP-089
 parent: null
-generation: 6
+generation: 7
 expensive_actions: []
 steps:
 - {id: GP-001, role: any, at: before_round, do: verify candidate diff has no whitespace defects, check: {type: cmd, argv: [git, diff, --check], expect_exit: 0, timeout_seconds: 20}, source: 'WP-087 GP-014: mixed CRLF whitespace reached a patch', state: retired}
 - {id: GP-002, role: any, at: before_round, do: build guarded release facial-cli before the first database-owner test of a round, check: {type: confirm}, source: 'WP-087 GP-019: owner tests spawn facial-cli from the same profile directory', state: active}
 - {id: GP-003, role: any, at: before_round, do: verify candidate diff has no whitespace defects outside stored-CRLF sources, check: {type: cmd, argv: [git, diff, --check, --, ., ':(exclude)product/src/media_thumbs.rs', ':(exclude)product/src/match_editor.rs'], expect_exit: 0, timeout_seconds: 20}, source: media_thumbs.rs and match_editor.rs are stored CRLF; CR on added lines is correct there, state: active}
 - {id: GP-004, role: any, at: before_round, do: verify WP-089 sources hold no text with a run of 5+ spaces, check: {type: cmd, argv: [git, grep, --untracked, -n, -E, '[^ ] {5,}[a-z]', --, product/src/ui_match_groups.rs, product/src/service_match_groups.rs, product/src/match_store/grouping.rs, product/src/match_store/grouping/pages.rs], expect_exit: 1, timeout_seconds: 20}, source: '2026-11-27: a shell heredoc dropped a string continuation; indentation became UI text', state: active}
+- {id: GP-005, role: any, at: before_round, do: rebuild guarded release facial-cli after a worker or engine source change, check: {type: confirm, inputs: [product/src/match_worker.rs, product/src/identity.rs]}, source: '2026-11-27: worker tests spawned a facial-cli built before a worker protocol change', state: active}

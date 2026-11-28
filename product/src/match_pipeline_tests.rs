@@ -113,6 +113,185 @@ fn provision_models(root: &Path) -> (PathBuf, String) {
     (manifest, generation)
 }
 
+/// Stride-8 grid cells (column, row) of the crowd fixture: six separate
+/// 80 px faces, more than one embedding unit takes (WP-089).
+const CROWD: [(usize, usize); 6] = [(10, 10), (30, 10), (50, 10), (10, 40), (30, 40), (50, 40)];
+
+/// Constant detector that reports one 80 px face at each cell of `cells`,
+/// with the landmark layout of `provision_models` at a quarter of its size.
+fn provision_crowd_models(root: &Path, cells: &[(usize, usize)]) -> (PathBuf, String) {
+    let mut planes = Vec::new();
+    for group in 0..4 {
+        for (stride_index, cells_in_plane) in [6400usize, 1600, 400].into_iter().enumerate() {
+            let width = [1, 1, 4, 10][group];
+            let mut values = vec![0f32; cells_in_plane * width];
+            if stride_index == 0 {
+                for &(col, row) in cells {
+                    let anchor = row * 80 + col;
+                    match group {
+                        0 | 1 => values[anchor] = 0.99,
+                        2 => values[anchor * 4..anchor * 4 + 4].copy_from_slice(&[
+                            0.,
+                            0.,
+                            10f32.ln(),
+                            10f32.ln(),
+                        ]),
+                        3 => {
+                            let (cx, cy) = ((col * 8) as f32, (row * 8) as f32);
+                            for (index, [dx, dy]) in
+                                [[-11., -7.], [11., -7.], [0., 5.], [-9., 16.], [9., 16.]]
+                                    .into_iter()
+                                    .enumerate()
+                            {
+                                values[anchor * 10 + index * 2] = (cx + dx) / 8. - col as f32;
+                                values[anchor * 10 + index * 2 + 1] = (cy + dy) / 8. - row as f32;
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            planes.push((vec![1, cells_in_plane as i64, width as i64], values));
+        }
+    }
+    let detector = root.join("crowd-detector.onnx");
+    let embedder = root.join("crowd-embedder.onnx");
+    fs::write(&detector, constant_model(640, planes)).unwrap();
+    let mut vector = vec![0.; 512];
+    vector[0] = 1.;
+    fs::write(&embedder, constant_model(112, vec![(vec![1, 512], vector)])).unwrap();
+    let manifest = root.join("models").join("match-inference-manifest-v1.json");
+    let engine = IdentityEngine::provision(&embedder, Some(&detector), &manifest)
+        .expect("constant crowd fixtures must pass normal provisioning");
+    let generation = engine.generation().to_string();
+    drop(engine);
+    (manifest, generation)
+}
+
+/// WP-089: detecting once and embedding the kept detections in ranges of
+/// `STILL_FACES_PER_UNIT` gives exactly the one-shot result.
+#[test]
+fn wp089_still_face_ranges_equal_the_one_shot_embedding() {
+    let root = std::env::temp_dir().join(format!(
+        "facial-wp089-still-ranges-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir(&root).unwrap();
+    let (manifest, _) = provision_crowd_models(&root, &CROWD);
+    let engine = IdentityEngine::load_manifest(&manifest).unwrap();
+    let mut encoded = Vec::new();
+    image::RgbImage::from_pixel(640, 640, image::Rgb([127, 127, 127]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut encoded),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    let source = Path::new("crowd.png");
+    let whole = engine.embed_faces_bytes(&encoded, source).unwrap();
+    assert_eq!(whole.faces.len(), CROWD.len());
+    let (image, detections) = engine.detect_still_bytes(&encoded, source).unwrap();
+    assert_eq!(detections.len(), CROWD.len());
+    let mut faces = Vec::new();
+    let mut failures = Vec::new();
+    let mut units = 0;
+    for first in (0..detections.len()).step_by(crate::match_worker::STILL_FACES_PER_UNIT) {
+        let end = (first + crate::match_worker::STILL_FACES_PER_UNIT).min(detections.len());
+        let (part, part_failures) =
+            engine.embed_detection_range(&image, &detections[first..end], first);
+        faces.extend(part);
+        failures.extend(part_failures);
+        units += 1;
+    }
+    assert_eq!(units, 2);
+    assert_eq!(faces.len(), whole.faces.len());
+    assert_eq!(failures.len(), whole.failures.len());
+    for (range, one_shot) in faces.iter().zip(&whole.faces) {
+        assert_eq!(range.face.bbox, one_shot.face.bbox);
+        assert_eq!(range.face.landmarks, one_shot.face.landmarks);
+        assert_eq!(range.bbox_normalized, one_shot.bbox_normalized);
+        assert_eq!(range.embedding.values(), one_shot.embedding.values());
+    }
+    drop(engine);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// WP-089: an image with more faces than one embedding unit takes is
+/// indexed through the real isolated worker in one detection unit and
+/// bounded embedding units, and every face is published once.
+#[test]
+fn wp089_crowded_still_image_is_indexed_in_bounded_units() {
+    use crate::match_store::{DesiredMode, JobLifecycle, MatchStore};
+    let root = std::env::temp_dir().join(format!(
+        "facial-wp089-crowd-pipeline-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir(&root).unwrap();
+    let media = root.join("media");
+    fs::create_dir(&media).unwrap();
+    image::RgbImage::from_pixel(640, 640, image::Rgb([127, 127, 127]))
+        .save(media.join("crowd.png"))
+        .unwrap();
+    let (manifest, generation) = provision_crowd_models(&root, &CROWD);
+    let store = MatchStore::open(&root).unwrap();
+    store.register_model_generation(&generation, true).unwrap();
+    store.activate_model_generation(&generation).unwrap();
+    store.set_desired_mode(DesiredMode::Running).unwrap();
+    let indexed = store.configure_index_root(&media, Vec::new()).unwrap();
+    let queued = store
+        .start_index_job(&indexed.root_id, &generation)
+        .unwrap();
+    let job = store
+        .set_job_lifecycle(&queued.job_id, JobLifecycle::Running)
+        .unwrap();
+    let mut worker = None;
+    run_match_index_job(
+        store.clone(),
+        job.job_id.clone(),
+        &mut worker,
+        &manifest,
+        Arc::new(crate::media_io::MediaIoCoordinator::new()),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let completed = store.job(&job.job_id).unwrap();
+    let assets = store.job_assets(&job.job_id).unwrap();
+    assert_eq!(
+        completed.lifecycle().unwrap(),
+        JobLifecycle::Completed,
+        "job {:?} {:?}; assets {:?}",
+        completed.failure_code,
+        completed.failure_message,
+        assets
+            .iter()
+            .map(|asset| (&asset.failure_code, &asset.failure_message))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!((completed.completed, completed.failed), (1, 0));
+    assert_eq!(assets.len(), 1);
+    let mut faces = store.derived_faces_for_asset(&assets[0]).unwrap();
+    faces.sort_by_key(|face| face.source_index);
+    assert_eq!(
+        faces
+            .iter()
+            .map(|face| face.source_index)
+            .collect::<Vec<_>>(),
+        (0..CROWD.len() as u32).collect::<Vec<_>>()
+    );
+    // Detection order is row-major over the grid cells, as in `CROWD`.
+    for (face, (col, row)) in faces.iter().zip(CROWD) {
+        let left = ((col * 8) as f32 - 40.) / 640.;
+        let top = ((row * 8) as f32 - 40.) / 640.;
+        assert!((face.bounds_normalized[0] - left).abs() < 1e-4, "{face:?}");
+        assert!((face.bounds_normalized[1] - top).abs() < 1e-4, "{face:?}");
+        assert!(face.alignment_valid);
+    }
+    assert!(worker.as_mut().unwrap().shutdown_and_confirm());
+    drop(worker);
+    drop(store);
+    crate::surreal_store::wait_until_closed(&crate::media_db::MediaDb::db_path(&root)).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn wp086_actual_video_pipeline_constant_models_complete_and_reopen() {
     pipeline_fixture(false);

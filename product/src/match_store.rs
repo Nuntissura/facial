@@ -47,7 +47,7 @@ use std::sync::{
 };
 use surrealdb::types::SurrealValue;
 
-const MATCH_SCHEMA_VERSION: u64 = 23;
+const MATCH_SCHEMA_VERSION: u64 = 24;
 
 /// The schema 22 -> 23 step (WP-089): only new, empty, regenerable grouping
 /// tables. A new store takes the same step right after its base schema.
@@ -55,6 +55,16 @@ fn grouping_schema_step_sql() -> String {
     format!(
         "BEGIN TRANSACTION; {} UPDATE match_schema_state:global SET schema_version = 23, updated_at = $updated_at; COMMIT TRANSACTION;",
         grouping::WP089_GROUPING_SCHEMA_SQL
+    )
+}
+
+/// The schema 23 -> 24 step (WP-089): the optional custom link similarity
+/// of the Match settings slider on two regenerable grouping tables. A new
+/// store takes it right after the 22 -> 23 step.
+fn grouping_policy_schema_step_sql() -> String {
+    format!(
+        "BEGIN TRANSACTION; {} UPDATE match_schema_state:global SET schema_version = 24, updated_at = $updated_at; COMMIT TRANSACTION;",
+        grouping::WP089_GROUPING_POLICY_SCHEMA_SQL
     )
 }
 const LEGACY_OPERATION_QUERY_PAGE_LIMIT: usize = 256;
@@ -2069,6 +2079,9 @@ pub struct MatchStore {
     autocomplete_refresh_failures: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     trusted_search_reconcile_failures: Arc<std::sync::atomic::AtomicUsize>,
+    /// Tables this store read whole, in order (WP-089 test evidence).
+    #[cfg(test)]
+    whole_table_reads: Arc<Mutex<Vec<String>>>,
     /// WP-089 fault injection: FaceIds the grouping neighbour query drops.
     #[cfg(test)]
     grouping_neighbour_omissions: Arc<Mutex<BTreeSet<String>>>,
@@ -2102,6 +2115,8 @@ impl MatchStore {
             autocomplete_refresh_failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             trusted_search_reconcile_failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            whole_table_reads: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             grouping_neighbour_omissions: Arc::new(Mutex::new(BTreeSet::new())),
             grouping_strikes: Arc::new(Mutex::new(grouping::GroupingStrikes::default())),
@@ -3250,6 +3265,19 @@ impl MatchStore {
                         .map_err(|error| format!("migrate Match schema v22 to v23: {error}"))?;
                     schema_version = 23;
                 }
+                if schema_version == 23
+                    && engine_version == surreal_store::ENGINE_VERSION
+                    && schema_generation == MATCH_SCHEMA_GENERATION
+                {
+                    // WP-089 adds one optional field to two regenerable tables.
+                    db.query(grouping_policy_schema_step_sql())
+                        .bind(("updated_at", updated_at.clone()))
+                        .await
+                        .map_err(|error| format!("migrate Match schema v23 to v24: {error}"))?
+                        .check()
+                        .map_err(|error| format!("migrate Match schema v23 to v24: {error}"))?;
+                    schema_version = 24;
+                }
                 if schema_version != MATCH_SCHEMA_VERSION
                     || engine_version != surreal_store::ENGINE_VERSION
                     || schema_generation != MATCH_SCHEMA_GENERATION
@@ -3277,7 +3305,8 @@ impl MatchStore {
                 context::WP086_CONTEXT_SCHEMA_SQL,
                 context::MEDIA_CONTEXT_SCHEMA
             ))
-            .bind(("schema_version", MATCH_SCHEMA_VERSION - 1))
+            // The base schema is version 22; the two grouping steps follow.
+            .bind(("schema_version", 22_u64))
             .bind(("engine_version", surreal_store::ENGINE_VERSION))
             .bind(("schema_generation", MATCH_SCHEMA_GENERATION))
             .bind(("updated_at", updated_at.clone()))
@@ -3286,11 +3315,17 @@ impl MatchStore {
             .check()
             .map_err(|error| format!("define Match schema: {error}"))?;
             db.query(grouping_schema_step_sql())
-                .bind(("updated_at", updated_at))
+                .bind(("updated_at", updated_at.clone()))
                 .await
                 .map_err(|error| format!("define Match grouping schema: {error}"))?
                 .check()
                 .map_err(|error| format!("define Match grouping schema: {error}"))?;
+            db.query(grouping_policy_schema_step_sql())
+                .bind(("updated_at", updated_at))
+                .await
+                .map_err(|error| format!("define Match grouping policy schema: {error}"))?
+                .check()
+                .map_err(|error| format!("define Match grouping policy schema: {error}"))?;
             Ok(())
         })
     }
@@ -4545,6 +4580,7 @@ impl MatchStore {
                 "desired_mode": self.desired_mode()?,
                 "holds": self.holds()?,
             },
+            "grouping": self.grouping_link_similarity_setting()?,
             "roots": roots,
             "jobs": jobs,
             "failed_assets": failed_assets,
@@ -5181,24 +5217,36 @@ impl MatchStore {
             return Err("injected Match trusted-search reconciliation failure".to_string());
         }
         let memberships = self.list_unlocked::<TrustedTemplateMembership>(TRUSTED_MEMBER_TABLE)?;
-        let assignments = self.list_unlocked::<Assignment>(ASSIGNMENT_TABLE)?;
-        let faces = self.list_unlocked::<FaceObservation>(FACE_TABLE)?;
-        let embeddings = self.list_unlocked::<FaceEmbedding>(EMBEDDING_TABLE)?;
-        let generations = self.list_unlocked::<ModelGeneration>(GENERATION_TABLE)?;
+        // WP-089: read only the rows the memberships name, by their record
+        // keys, never whole face or embedding tables; on a large library the
+        // embedding table alone cannot be read in one unit.
+        let generations = if memberships.is_empty() {
+            Vec::new()
+        } else {
+            self.list_unlocked::<ModelGeneration>(GENERATION_TABLE)?
+        };
         let mut desired = Vec::new();
         for membership in memberships {
-            let assignment = assignments.iter().find(|assignment| {
-                assignment.face_id == membership.face_id
-                    && assignment.state == AssignmentState::OperatorConfirmed.as_str()
-                    && assignment.look_id.as_deref() == Some(membership.look_id.as_str())
-            });
-            let face = faces.iter().find(|face| face.face_id == membership.face_id);
-            let embedding = embeddings.iter().find(|embedding| {
-                embedding.embedding_id == membership.embedding_id
-                    && embedding.face_id == membership.face_id
-                    && embedding.model_generation == membership.model_generation
-                    && embedding.active
-            });
+            let assignment = self
+                .get_one_unlocked::<Assignment>(ASSIGNMENT_TABLE, &membership.face_id)?
+                .filter(|assignment| {
+                    assignment.face_id == membership.face_id
+                        && assignment.state == AssignmentState::OperatorConfirmed.as_str()
+                        && assignment.look_id.as_deref() == Some(membership.look_id.as_str())
+                });
+            let face = self
+                .get_one_unlocked::<FaceObservation>(FACE_TABLE, &membership.face_id)?
+                .filter(|face| face.face_id == membership.face_id);
+            let embedding = self
+                .get_one_unlocked::<FaceEmbedding>(EMBEDDING_TABLE, &membership.embedding_id)?
+                .filter(|embedding| {
+                    embedding.embedding_id == membership.embedding_id
+                        && embedding.face_id == membership.face_id
+                        && embedding.model_generation == membership.model_generation
+                        && embedding.active
+                });
+            let (assignment, face, embedding) =
+                (assignment.as_ref(), face.as_ref(), embedding.as_ref());
             let generation_ready = generations.iter().any(|generation| {
                 generation.generation == membership.model_generation
                     && generation.validated
@@ -9032,6 +9080,11 @@ impl MatchStore {
     }
 
     fn list_unlocked<T: DeserializeOwned>(&self, table: &str) -> Result<Vec<T>, String> {
+        #[cfg(test)]
+        self.whole_table_reads
+            .lock()
+            .unwrap()
+            .push(table.to_string());
         let db = self.database();
         let sql = format!("SELECT * OMIT id FROM {table};");
         let rows: Vec<Value> = surreal_store::run(async move {
@@ -12723,7 +12776,10 @@ mod tests {
             .nearest_trusted(&vector(0, 0.0), "model-a", 8, 4)
             .unwrap_err()
             .contains("current trusted index build receipt"));
+        store.whole_table_reads.lock().unwrap().clear();
         assert_eq!(store.reconcile_trusted_search().unwrap(), 1);
+        // WP-089: a member's rows are read by key, never whole tables.
+        assert_wp089_no_whole_face_reads(&store);
         // Trusted-gallery mutation deliberately invalidates prior calibration.
         // Restore this downstream-ready test fixture only after the gallery is final.
         activate_calibration(&store, "model-a", "cal-a", &strict_envelope_hash);
@@ -15320,6 +15376,38 @@ mod tests {
             published_at: now(),
         };
         (root, store, revision_fence, projection)
+    }
+
+    /// WP-089: trusted-search reconciliation never reads the face,
+    /// embedding or assignment table whole.
+    fn assert_wp089_no_whole_face_reads(store: &MatchStore) {
+        let reads = store.whole_table_reads.lock().unwrap().clone();
+        for table in [FACE_TABLE, EMBEDDING_TABLE, ASSIGNMENT_TABLE] {
+            assert!(
+                !reads.iter().any(|read| read == table),
+                "trusted-search reconciliation read {table} whole: {reads:?}"
+            );
+        }
+    }
+
+    /// WP-089: opening a store without trusted members reads no face,
+    /// embedding or assignment table whole, however many rows they hold; on a
+    /// large library the embedding table alone could not be read in one unit,
+    /// and the store failed to open.
+    #[test]
+    fn wp089_store_opens_without_reading_face_or_embedding_tables_whole() {
+        let (root, store, _, _) = persist_fixture("wp089-open-reads");
+        drop(store);
+        surreal_store::wait_until_closed(&MediaDb::db_path(&root)).unwrap();
+        let reopened = MatchStore::open(&root).unwrap();
+        assert_wp089_no_whole_face_reads(&reopened);
+        reopened.whole_table_reads.lock().unwrap().clear();
+        assert_eq!(reopened.reconcile_trusted_search().unwrap(), 0);
+        assert_wp089_no_whole_face_reads(&reopened);
+        let db_path = MediaDb::db_path(&root);
+        drop(reopened);
+        surreal_store::wait_until_closed(&db_path).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
