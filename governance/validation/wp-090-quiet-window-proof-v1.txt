@@ -1,0 +1,41 @@
+WP-090 quiet-window proof, 2026-12-04. <scratch> = a session temp folder outside the repo.
+Probe: GUI-subsystem exe (#![windows_subsystem = "windows"], PE subsystem 2) depending on product/vendor/tract-linalg by path; calls tract_linalg::cache::cache_info(), writes pid/l2/l3 to a file, sleeps 3 s.
+Watcher: comfyui-workbench/scripts/quiet_window_watch.ps1 -SelfTest (PASS), then -Run <probe> -Seconds 15.
+Process catch: Register-CimIndicationEvent on __InstanceCreationEvent WITHIN 0.1 for Win32_Process.
+
+== self-test (first line) ==
+SELF-TEST PASS: the hook reported the test window
+
+== probe source ==
+// WP-090 probe: a GUI-subsystem process (like facial.exe) that runs tract-linalg's cache probe.
+#![windows_subsystem = "windows"]
+fn main() {
+    let out = std::env::args().nth(1).expect("result path");
+    let started = std::time::Instant::now();
+    let ci = tract_linalg::cache::cache_info();
+    let line = format!(
+        "pid={} l2={} l3={} cache_info_ms={}\n",
+        std::process::id(), ci.l2, ci.l3, started.elapsed().as_millis()
+    );
+    std::fs::write(out, line).expect("write result");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+}
+
+== result ==
+watcher_exit=0
+watcher_verdict=QUIET: no visible console or terminal window in the watched period (hook)
+probe_result=pid=169660 l2=8388608 l3=67108864 cache_info_ms=129
+probe_process=wp090-wmic-probe.exe[169660] at 05:42:53.170
+wmic_children_of_probe=1
+  05:42:53.169 WMIC.exe[128520] parent=169660 cmd="wmic" cpu get L2CacheSize,L3CacheSize /format:value
+watcher_report:
+QUIET: no visible console or terminal window in the watched period (hook)
+05:42:52.997 >>> starting hidden: <scratch>\wp090-probe\target\release\wp090-wmic-probe.exe "<scratch>\probe-result.txt"
+05:42:53.612 PROC wp090-wmic-probe.exe[169660] <- pwsh.exe[114028] | "<scratch>\wp090-probe\target\release\wp090-wmic-probe.exe" "<scratch>... (cut by watcher)
+05:42:54.417 PROC sleep.exe[76440] <- [117740] | "C:\Program Files\Git\usr\bin\sleep.exe" 5
+05:42:59.794 PROC sleep.exe[11280] <- [173872] | "C:\Program Files\Git\usr\bin\sleep.exe" 5
+05:43:00.658 PROC chrome.exe[96388] <- chrome.exe[18248] | "C:\Program Files\Google\Chrome\Application\chrome.exe" --type=renderer --extension-process --origin-trial-disabled-features=CanvasTextNg|WebAssemblyCustomDescriptors --no-pre-read-main-dll --video-ca
+05:43:01.508 PROC chrome.exe[134728] <- chrome.exe[18248] | "C:\Program Files\Google\Chrome\Application\chrome.exe" --type=renderer --extension-process --origin-trial-disabled-features=CanvasTextNg|WebAssemblyCustomDescriptors --no-pre-read-main-dll --video-ca
+05:43:01.508 PROC chrome.exe[111444] <- chrome.exe[18248] | "C:\Program Files\Google\Chrome\Application\chrome.exe" --type=renderer --origin-trial-disabled-features=CanvasTextNg|WebAssemblyCustomDescriptors --no-pre-read-main-dll --video-capture-use-gpu-memory
+05:43:04.481 PROC sleep.exe[36548] <- [48716] | "C:\Program Files\Git\usr\bin\sleep.exe" 5
+05:43:08.403 <<< exited=True

@@ -89,3 +89,5 @@ surrealdb-core = { path = "vendor/surrealdb-core" }
 eframe = { path = "vendor/eframe" }
 tract-cuda = { path = "vendor/tract-cuda" }
 cudarc = { path = "vendor/cudarc" }
+# WP-090: tract-linalg 0.23.5 with its Windows wmic cache probe run under CREATE_NO_WINDOW (no console flash).
+tract-linalg = { path = "vendor/tract-linalg" }

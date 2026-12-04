@@ -1,0 +1,73 @@
+workpacket_id: WP-090
+taskboard_id: TB-FACIAL-WORKBENCH-001
+title: "Stop the console window tract-linalg opens for its wmic cache probe on Windows"
+status: in_progress
+owner: model
+created_at: "2026-12-04"
+updated_at: "2026-12-04"
+dependencies: []
+scope:
+  - product/vendor/tract-linalg
+  - product/vendor/wp090-tract-linalg-provenance.json
+  - product/Cargo.toml
+  - product/Cargo.lock
+  - .gitattributes
+  - governance/taskboard.yaml
+  - governance/validation/wp-090-quiet-window-proof-v1.txt
+assumptions:
+  - "Cause proven in CUI Studio on 2026-12-04 (cui-studio/WP-021): an event-hook window watcher caught `wmic cpu get L2CacheSize,L3CacheSize` started by the GUI process with a console window that took the foreground. The only caller is tract-linalg src/cache.rs Windows detect(), which runs it once per process without CREATE_NO_WINDOW."
+  - "tract-linalg 0.23.5, pinned by Facial, has the same call; 0.23.5 through 0.23.11 (newest) all lack the flag, so a version bump does not fix it."
+  - "Operator approved the same fix for Facial on 2026-12-04 ('Yes, patch Facial')."
+non_goals:
+  - "Any other tract-linalg change, version change, or replacement of the wmic probe."
+  - "Release packaging, push, or merge without the operator's OK."
+  - "Auditing other Facial dependencies for child processes."
+acceptance_criteria:
+  - "product/vendor/tract-linalg is tract-linalg 0.23.5 from crates.io with only src/cache.rs changed: the wmic Command gets creation_flags(CREATE_NO_WINDOW = 0x0800_0000)."
+  - "product/vendor/wp090-tract-linalg-provenance.json lists sha256 and upstream_sha256 for every vendored file and the upstream .crate sha256; only src/cache.rs differs."
+  - "product/Cargo.toml [patch.crates-io] points tract-linalg at vendor/tract-linalg, and cargo tree -i tract-linalg through the guard shows the vendored path."
+  - "A GUI-subsystem probe exe that calls tract_linalg::cache::cache_info() from the vendored path starts WMIC.exe while the quiet window watcher reports no window."
+  - "Guarded check of all targets passes; the full Cargo suite is run once at the WP boundary and its result recorded; scratch is cleaned; governance YAML parses."
+validation:
+  - method: "& ./product/scripts/cargo-workspace.ps1 -Probe, then -CargoArgs @('check','--all-targets')"
+    expected: "Canonical paths; check passes."
+  - method: "& ./product/scripts/cargo-workspace.ps1 -CargoArgs @('tree','-i','tract-linalg')"
+    expected: "tract-linalg v0.23.5 resolved from product/vendor/tract-linalg."
+  - method: "comfyui-workbench/scripts/quiet_window_watch.ps1 -SelfTest, then -Run <windows-subsystem probe.exe> -Seconds 15, with a WMI Win32_Process creation catch"
+    expected: "SelfTest PASS; WMIC.exe created with the probe as parent; watcher verdict QUIET."
+  - method: "& ./product/scripts/cargo-workspace.ps1 -CargoArgs @('test','--all-targets')"
+    expected: "Result recorded honestly at the WP boundary."
+  - method: "& ./product/scripts/cargo-workspace.ps1 -Clean; powershell -ExecutionPolicy Bypass -File governance/check-governance-yaml.ps1"
+    expected: "build-artifacts/cargo and build-artifacts/tmp absent; every governance YAML parses."
+notes:
+  - "SESSION_WP_BATCH: WP-090. FULL_CARGO_SUITE: FAIL (pre-existing failures, see outcome); WP-090 stays in_progress until a full-suite PASS on this source per CODEX 5.0.1."
+  - "Evidence: governance/validation/wp-090-quiet-window-proof-v1.txt (quiet-window proof)."
+  - "The guard has no tree command (allowed: build, check, test, run, fmt, clippy, metadata), so the dependency graph was read with guarded cargo metadata --filter-platform x86_64-pc-windows-msvc instead of cargo tree."
+  - "No unpatched-window baseline was shown on this machine, to avoid a focus-taking window while the operator works; the unpatched behaviour was proven in CUI Studio (cui-studio/WP-021) the same day."
+  - "Same fix as CUI Studio release 01.109 (cui-studio/src-tauri/vendor/tract-linalg, tract-linalg 0.23.10)."
+  - "The vendored tree is marked -text in .gitattributes so Git keeps its bytes, and the provenance hashes, unchanged."
+  - "Drop the patch when an upstream tract-linalg release sets CREATE_NO_WINDOW on the probe (check src/cache.rs before any tract upgrade)."
+outcome: >-
+  2026-12-04. Done and proven: src/cache.rs is the only file that differs from upstream tract-linalg 0.23.5
+  (provenance: 429 files hashed, upstream .crate sha256 09801234205dc22366c1609d09343e80757846cf1a27bfc310696e0e67b9c038,
+  equal to the Cargo.lock checksum it replaces). Guard Probe showed canonical paths; guarded check --all-targets passed
+  (warnings only). Guarded cargo metadata shows exactly one tract-linalg, path+file product/vendor/tract-linalg 0.23.5
+  with features multithread-mm and rayon, used by facial and tract-core; no registry copy remains. Cargo.lock loses only
+  that package's source and checksum lines. Quiet proof: watcher SelfTest PASS; a GUI-subsystem probe (PE subsystem 2)
+  built against the vendored crate called cache_info(); WMI caught WMIC.exe started with the probe as parent
+  ("wmic" cpu get L2CacheSize,L3CacheSize /format:value); the probe read L2 8388608 and L3 67108864 from its output;
+  watcher verdict QUIET, exit 0.
+  Full Cargo suite at the WP boundary: FAIL. test --all-targets: lib 816 passed, 47 failed, 24 ignored (1135 s); cargo
+  stopped after lib, so the two bin targets were then run with test --bins: 0 tests each, pass. A second session was
+  compiling another project on this machine during the run. 45 of the 47 failed with Match store initialization
+  "define Match schema: safe_unit_timeout: database owner execution deadline; commit_outcome_unknown", directly or as
+  match_store_initialization_failed. Reruns of exactly those 47 on the patched build: 2 passed / 45 failed while the
+  other compile ran; 42 passed / 5 failed on a quiet machine. A/B with upstream cache.rs restored (only that file,
+  rebuilt through the guard): 4 passed / 43 failed with the same timeout, so these failures occur without WP-090 and
+  vary with machine load. Two failed in every run, patched and baseline:
+  match_store::grouping::tests::wp089_a_seed_reaches_eligible_faces_behind_many_named_neighbours (assertion 0 vs 1 when
+  the store opens, otherwise the same timeout) and match_worker::tests::wp086_actual_portable_gui_worker_is_hidden_without_cli_sibling
+  ("build --bins before actual GUI-worker proof": it needs facial.exe beside the test binary). The patched cache.rs was
+  restored after the A/B and its sha256 matches the provenance. Open for the operator: the Match schema-init deadline
+  under load and the two always-failing tests belong to WP-086/WP-087/WP-089, not to this packet; WP-090 can move to
+  completed after a full-suite PASS. Not pushed, merged or packaged.

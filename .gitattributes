@@ -1,2 +1,3 @@
 product/vendor/eframe/** -text
 product/vendor/surrealdb-core/** -text
+product/vendor/tract-linalg/** -text
